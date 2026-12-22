@@ -76,36 +76,65 @@ static int parent_is_compatible(struct dvm_class *child,struct dvm_class *parent
  * 侧通过 JNI 调用 MotionEvent/InputEvent 的 getter 读取动作、坐标、时间。
  * 这里实现最小真实快照对象（每对象一份 motion_event），并给宿主触摸转发
  * 暴露 sdk_motion_event_create()。obtain() 与常量按 Android 契约提供。 */
-typedef struct { int action,source,device_id,flags; int64_t down_time,event_time,event_ns; uint64_t sequence; uint32_t count;
- struct { int id; float x,y,raw_x,raw_y,pressure,size,touch_major,touch_minor,orientation; } pts[16]; } motion_event;
+typedef struct {
+ int id;
+ float x,y,raw_x,raw_y,pressure,size,touch_major,touch_minor,orientation;
+} motion_point;
+typedef struct {
+ int action,source,device_id,flags;
+ int64_t down_time,event_time,event_ns;
+ uint64_t sequence;
+ uint32_t count;
+ motion_point pts[];
+} motion_event;
 static void me_destroy(void*p){free(p);}
 static motion_event* me_data(struct dvm_object*o){return o&&o->data_destroy==me_destroy?o->data:NULL;}
-__attribute__((visibility("default"))) dvm_ref sdk_motion_event_create(struct dvm*v,int action,int pointer_id,
- float x,float y,int source,int64_t down_time_ms,int64_t event_time_ms){
- if(!v)return 0;
+/* Counts are bounded by MT_MAX at the packet boundary. Keep the snapshot
+ * private to its MotionEvent, including when Java obtains a retained copy. */
+static size_t me_bytes(uint32_t count){
+ return sizeof(motion_event)+count*sizeof(motion_point);
+}
+static motion_event *me_alloc(struct dvm *v,uint32_t count){
+ motion_event *e=calloc(1,me_bytes(count));
+ if(!e){dvm__throw(v,"java/lang/OutOfMemoryError","MotionEvent");return NULL;}
+ e->device_id=-1;
+ e->count=count;
+ return e;
+}
+static dvm_ref me_wrap(struct dvm *v,motion_event *e){
  struct dvm_class *cls=dvm_find_class_or_external(v,"android/view/MotionEvent");
- if(!cls){dvm__throw(v,"java/lang/NoClassDefFoundError","android/view/MotionEvent");return 0;}
- dvm_ref r=dvm_new_object(v,cls);struct dvm_object*o=dvm__obj(v,r);
- if(!o){dvm__throw(v,"java/lang/OutOfMemoryError","MotionEvent");return 0;}
- motion_event*e=calloc(1,sizeof *e);
- if(!e){dvm__throw(v,"java/lang/OutOfMemoryError","MotionEvent");return 0;}
- e->action=action;e->source=source;e->device_id=-1;e->down_time=down_time_ms;e->event_time=event_time_ms;e->event_ns=event_time_ms*1000000;e->count=1;
- e->pts[0].id=pointer_id;e->pts[0].x=x;e->pts[0].y=y;e->pts[0].raw_x=x;e->pts[0].raw_y=y;
- e->pts[0].pressure=1.0f;e->pts[0].size=1.0f;
+ if(!cls){free(e);dvm__throw(v,"java/lang/NoClassDefFoundError","android/view/MotionEvent");return 0;}
+ dvm_ref r=dvm_new_object(v,cls);
+ struct dvm_object *o=dvm__obj(v,r);
+ if(!o){
+  free(e);
+  if(!dvm_exception(v))dvm__throw(v,"java/lang/OutOfMemoryError","MotionEvent");
+  return 0;
+ }
  o->data=e;o->data_destroy=me_destroy;
  return r;
 }
+__attribute__((visibility("default"))) dvm_ref sdk_motion_event_create(struct dvm*v,int action,int pointer_id,
+ float x,float y,int source,int64_t down_time_ms,int64_t event_time_ms){
+ if(!v)return 0;
+ motion_event *e=me_alloc(v,1);if(!e)return 0;
+ e->action=action;e->source=source;e->down_time=down_time_ms;e->event_time=event_time_ms;e->event_ns=event_time_ms*1000000;
+ e->pts[0].id=pointer_id;e->pts[0].x=x;e->pts[0].y=y;e->pts[0].raw_x=x;e->pts[0].raw_y=y;
+ e->pts[0].pressure=1.0f;e->pts[0].size=1.0f;
+ return me_wrap(v,e);
+}
 __attribute__((visibility("default"))) dvm_ref sdk_motion_event_create_multi(struct dvm*v,const mt_packet *p){
+ if(!v)return 0;
  if(!p||!p->count||p->count>MT_MAX||((unsigned)p->action>>8)>=p->count){dvm__throw(v,"java/lang/IllegalArgumentException","MotionEvent snapshot");return 0;}
- dvm_ref r=sdk_motion_event_create(v,p->action,p->points[0].id,p->points[0].x,p->points[0].y,4098,p->down_ns/1000000,p->event_ns/1000000);
- motion_event *e=me_data(dvm__obj(v,r));if(!e)return 0;
- e->count=p->count;e->sequence=p->sequence;e->event_ns=p->event_ns;
+ motion_event *e=me_alloc(v,p->count);if(!e)return 0;
+ e->action=p->action;e->source=4098;e->sequence=p->sequence;
+ e->down_time=p->down_ns/1000000;e->event_time=p->event_ns/1000000;e->event_ns=p->event_ns;
  for(unsigned i=0;i<p->count;i++){
   e->pts[i].id=p->points[i].id;e->pts[i].x=p->points[i].x;e->pts[i].y=p->points[i].y;
   e->pts[i].raw_x=p->points[i].raw_x;e->pts[i].raw_y=p->points[i].raw_y;
   e->pts[i].pressure=p->points[i].pressure;e->pts[i].size=p->points[i].size;
  }
- return r;
+ return me_wrap(v,e);
 }
 uint64_t sdk_motion_event_sequence(struct dvm*v,dvm_ref r){motion_event *e=me_data(dvm__obj(v,r));return e?e->sequence:0;}
 bool sdk_motion_event_set_device_id(struct dvm*v,dvm_ref event,int id){
@@ -116,15 +145,17 @@ static bool me_call(struct dvm*v,const char*m,const char*sig,dvm_ref self,const 
   if(!a[0].l){dvm__throw(v,"java/lang/NullPointerException","MotionEvent.obtain(null)");return true;}
   motion_event *src=me_data(dvm__obj(v,a[0].l));
   if(!src){dvm__throw(v,"java/lang/IllegalArgumentException","MotionEvent payload missing");return true;}
-  /* Independent snapshot: Unity retains this copy after the host event dies. */
-  motion_event snapshot=*src;
-  dvm_pin(v,a[0].l);
-  dvm_ref copy=sdk_motion_event_create(v,snapshot.action,snapshot.pts[0].id,
-   snapshot.pts[0].x,snapshot.pts[0].y,snapshot.source,snapshot.down_time,snapshot.event_time);
-  if(copy){motion_event *dst=me_data(dvm__obj(v,copy));if(dst)*dst=snapshot;}
-  dvm_unpin(v,a[0].l);out->l=copy;
+  /* Copy before class lookup or guest allocation can reenter the VM. */
+  size_t bytes=me_bytes(src->count);
+  motion_event *snapshot=malloc(bytes);
+  if(!snapshot){out->l=0;dvm__throw(v,"java/lang/OutOfMemoryError","MotionEvent.obtain");return true;}
+  memcpy(snapshot,src,bytes);
+  dvm_ref copy=me_wrap(v,snapshot);
+  out->l=copy;
+#ifdef BANDORI_DIAGNOSTICS
   FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");
-  if(f){fprintf(f,"TOUCH_COPY src=%u dst=%u action=%d source=%d count=%u\n",a[0].l,copy,snapshot.action,snapshot.source,snapshot.count);fclose(f);}
+  if(f){if(copy)fprintf(f,"TOUCH_COPY src=%u dst=%u action=%d source=%d count=%u\n",a[0].l,copy,snapshot->action,snapshot->source,snapshot->count);fclose(f);}
+#endif
   return copy!=0||dvm_exception(v);
  }
  if(!strcmp(m,"obtain")&&!strcmp(sig,"(JJIFFI)Landroid/view/MotionEvent;")&&n==6){
@@ -133,11 +164,13 @@ static bool me_call(struct dvm*v,const char*m,const char*sig,dvm_ref self,const 
  }
  struct dvm_object*o=dvm__obj(v,self);motion_event*e=me_data(o);
  if(!e)return false;
+#ifdef BANDORI_DIAGNOSTICS
  {
   static int logged;
   if(logged<64){logged++;FILE*f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");
    if(f){fprintf(f,"MOTIONEVENT_CALL name=%s sig=%s action=%d count=%u x=%.1f y=%.1f\n",m,sig,e->action,(unsigned)e->count,e->pts[0].x,e->pts[0].y);fclose(f);}}
  }
+#endif
  if(!strcmp(m,"getAction")&&!strcmp(sig,"()I")&&n==0){out->i=e->action;return true;}
  if(!strcmp(m,"getActionMasked")&&!strcmp(sig,"()I")&&n==0){out->i=e->action&0xff;return true;}
  if(!strcmp(m,"getActionIndex")&&!strcmp(sig,"()I")&&n==0){out->i=(e->action&0xff00)>>8;return true;}

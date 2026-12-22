@@ -78,12 +78,17 @@ static void gc_fast_gil_acquired(struct dvm *vm){
  gc_stw_thread_acquired(vm);
  if(gc_fast_running&&gc_fast_vm==vm){if(!pthread_equal(pthread_self(),gc_fast_owner))++gc_fast_handoffs;else gc_fast_owner_acquired_ns=gc_fast_ns();}
 }
+#ifdef BANDORI_DIAGNOSTICS
 static void gc_fast_slice_end(struct gc_fast_mark *s,const char *phase,bool force){
+ /* A full or unavailable timing buffer must never abort a collection. */
+ if(!s->slices||s->nslices>=s->slice_capacity)return;
  uint64_t now=gc_fast_ns();if(!force&&now-s->slice_begin<250000u)return;
- if(s->slices&&s->nslices<s->slice_capacity)s->slices[s->nslices++]=(struct gc_fast_slice){.phase=phase,.last_class=s->last_class,.ns=now-s->slice_begin,.last_ref=s->last_ref};
- else {s->failed=true;s->failure="slice_log_capacity";}
+ s->slices[s->nslices++]=(struct gc_fast_slice){.phase=phase,.last_class=s->last_class,.ns=now-s->slice_begin,.last_ref=s->last_ref};
  s->slice_begin=now; /* phase interval, NOT a separately resumed pause */
 }
+#else
+#define gc_fast_slice_end(s,phase,force) ((void)0)
+#endif
 static struct gc_fast_class_count *gc_fast_class_entry(struct gc_fast_mark *s,struct dvm_class *cls){
  size_t i=((uintptr_t)cls>>4)&(s->class_capacity-1),probes=0;
  while(s->classes[i].cls&&s->classes[i].cls!=cls){i=(i+1)&(s->class_capacity-1);if(++probes==s->class_capacity){s->inventory_overflow++;return NULL;}}
@@ -192,10 +197,11 @@ static bool gc_fast_native_stack(struct gc_fast_mark *s){
  int rc=pthread_attr_getstack(&a,&base,&length);pthread_attr_destroy(&a);
  uintptr_t here=(uintptr_t)&a,lo=(uintptr_t)base,hi=lo+length;
  if(rc||hi<lo||here<lo||here>=hi)return false;here&=~(uintptr_t)(sizeof(uintptr_t)-1);
- size_t capacity=(hi-here)/sizeof(uintptr_t)+sizeof registers/sizeof(uintptr_t)+2;
+ const size_t register_bytes=sizeof registers;
+ size_t capacity=(hi-here)/sizeof(uintptr_t)+register_bytes/sizeof(uintptr_t)+2;
  if(capacity>SIZE_MAX/sizeof(uintptr_t)||!gc_fast_reserve(&gc_fast_pool.ranges,&gc_fast_pool.ranges_n,capacity*sizeof(uintptr_t)))return false;
  uintptr_t *words=gc_fast_pool.ranges;size_t count=0;
- gc_native_capture(s,&registers,sizeof registers,words,&count);gc_native_capture(s,(void *)here,hi-here,words,&count);
+ gc_native_capture(s,&registers,register_bytes,words,&count);gc_native_capture(s,(void *)here,hi-here,words,&count);
  qsort(words,count,sizeof *words,gc_native_word_cmp);size_t unique=0;for(size_t i=0;i<count;i++)if(!unique||words[i]!=words[unique-1])words[unique++]=words[i];
  /* Same conservative intervals as the old 6*heap range sort, including
   * overlapping owners and native interior array/string/slot pointers. */
@@ -310,6 +316,7 @@ static size_t gc_young_used(struct dvm *vm){size_t bytes=0;for(dvm_ref r=1;r<=vm
 extern bool sdk_input_gc_touch_snapshot(uint64_t *,uint64_t *) __attribute__((weak));
 bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
  if(!vm||!dvm_gil_held(vm)||gc_fast_running||vm->gc_initializing||vm->gc_destroying)return false;
+ if(vm->gc&&vm->gc->visiting)return false;
  if(!dvm_gc_contract_healthy())return false;
  dvm_gc_metrics_attempt(reason);
  gc_fast_configuration(vm,true);if(!gc_fast_enabled)return false;
@@ -334,20 +341,30 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
  if(complete){
   complete=gc_fast_reserve(&gc_fast_pool.work,&gc_fast_pool.work_n,(s.capacity?s.capacity:1)*sizeof(dvm_ref))&&
     gc_fast_reserve(&gc_fast_pool.weak,&gc_fast_pool.weak_n,s.capacity+1)&&
-    gc_fast_reserve(&gc_fast_pool.classes,&gc_fast_pool.classes_n,s.class_capacity*sizeof *s.classes)&&
-    gc_fast_reserve(&gc_fast_pool.slices,&gc_fast_pool.slices_n,s.slice_capacity*sizeof *s.slices);
+    gc_fast_reserve(&gc_fast_pool.classes,&gc_fast_pool.classes_n,s.class_capacity*sizeof *s.classes);
   if(!complete)abort_reason="root_workspace_unavailable";
  }
- s.slices=gc_fast_pool.slices;
+#ifdef BANDORI_DIAGNOSTICS
+ if(complete&&gc_fast_reserve(&gc_fast_pool.slices,&gc_fast_pool.slices_n,s.slice_capacity*sizeof *s.slices))
+  s.slices=gc_fast_pool.slices;
+#endif
  s.work=gc_fast_pool.work;s.weak_targets=gc_fast_pool.weak;s.classes=gc_fast_pool.classes;
  if(complete){memset(s.weak_targets,0,s.capacity+1);memset(s.classes,0,s.class_capacity*sizeof *s.classes);}
  uint64_t scratch_end=gc_fast_ns();
  if(s.slices){s.slices[s.nslices++]=(struct gc_fast_slice){.phase="pre_mark_accounting",.ns=scratch_begin-enter_end};s.slice_begin=scratch_begin;}
  gc_fast_slice_end(&s,"scratch",true);
  if(complete)gc_layout_stw_epoch=++gc_layout_next_stw_epoch;
+ /* The classification pins are local to the collector. Auto-borrowing
+  * them into the caller's scope would make every object a strong root.
+  * Root providers below enter their own independent visit. */
+ if(complete&&vm->gc){vm->gc->visiting=true;vm->gc->visit_failed=false;}
  for(dvm_ref r=1;complete&&r<=s.capacity;r++){
   struct dvm_object *o=heap_slot(vm,r);s.last_ref=r;s.last_class=o->live&&o->cls?o->cls->name:"none";if(o->live){o->gc_flags&=~DVM_GC_MARKED;gc_fast_classify(&s,o);}
   gc_fast_slice_end(&s,"classify",false);
+ }
+ if(complete&&vm->gc){
+  vm->gc->visiting=false;
+  if(vm->gc->visit_failed){complete=false;abort_reason="classification_visit_failed";}
  }
  gc_fast_slice_end(&s,"classify",true);
  if(complete&&(!dvm_gc_visit_roots(vm,DVM_GC_ROOT_STRONG,gc_fast_mark_slot,&s)||s.failed)){complete=false;abort_reason="root_enumeration_incomplete";}
@@ -432,10 +449,13 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
  }
  gc_destroy_flush();gc_stw_write(&receipt,begin);if(s.classes&&complete)gc_fast_inventory_write(&s,begin);
  static pid_t csv_pid;bool first=csv_pid!=getpid();csv_pid=getpid();
- FILE *f=fopen(GC_FAST_DIR "gc-collect-slices.csv",first?"w":"a");if(f){
+ FILE *f;
+#ifdef BANDORI_DIAGNOSTICS
+ f=fopen(GC_FAST_DIR "gc-collect-slices.csv",first?"w":"a");if(f){
   if(first)fputs("pid,mono_ms,phase,work_ms,independent_pause,last_ref,last_class\n",f);
   for(size_t i=0;i<s.nslices;i++)fprintf(f,"%d,%llu,%s,%.6f,0,%u,%s\n",getpid(),(unsigned long long)begin,s.slices[i].phase,(double)s.slices[i].ns/1e6,s.slices[i].last_ref,s.slices[i].last_class?s.slices[i].last_class:"none");fclose(f);
  }
+#endif
  f=fopen(GC_FAST_DIR "gc-collect-stw.csv",first?"w":"a");if(f){
   if(first)fputs("pid,mono_ms,marked_objects,pause_ms,STW_enter_ms,scratch_ms,mark_ms,sweep_ms,STW_exit_ms,total_threads,arrived_threads,touch_valid,queued_before,queued_after,dropped_before,dropped_after,scratch_reserved_bytes,scratch_grew,bad_self,denied_before,denied_after\n",f);
   fprintf(f,"%d,%llu,%zu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%u,%d,%llu,%llu,%llu,%llu,%zu,%d,%zu,%zu,%zu\n",getpid(),(unsigned long long)begin,marked,hold_ms,enter_ms,scratch_ms,mark_ms,sweep_ms,exit_ms,receipt.total,receipt.arrived,touch_valid,(unsigned long long)touch_queued_before,(unsigned long long)touch_queued_after,(unsigned long long)touch_dropped_before,(unsigned long long)touch_dropped_after,scratch_bytes,scratch_bytes!=old_pool,bad_self,rb.denied,ra.denied);fclose(f);
