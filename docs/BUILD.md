@@ -28,7 +28,7 @@ python tools/prepare_from_apk.py --apk $env:BG_APK --icon-only
 powershell -ExecutionPolicy Bypass -File tools\build_native.ps1
 ```
 
-[原生构建入口](../tools/build_native.ps1) 依次编译 PCRE2、Mbed TLS、SQLite 适配库，生成应用元数据，组装运行时并生成宿主资源清单。它将 `libsdktrace.so` 复制到正式宿主并调用 [素材检查工具](../tools/verify_no_embedded_assets.py)。
+[原生构建入口](../tools/build_native.ps1) 依次编译 PCRE2、Mbed TLS、SQLite 适配库，生成应用元数据，组装常驻运行时并生成宿主资源清单。它复用 APK 准备阶段生成的游戏库，将 `libsdktrace.so` 和 `libgame_sqlite.so` 复制到宿主，并调用 [素材检查工具](../tools/verify_no_embedded_assets.py)。
 
 工具默认使用 DevEco Studio 的标准安装位置。自定义安装时检查 [PowerShell 入口](../tools/build_native.ps1)、[PCRE2 编译](../tools/build_pcre2.py)、[Mbed TLS 编译](../tools/build_mbedtls.py) 和 [运行时编译](../tools/build_runtime.py) 中的 SDK 路径。
 
@@ -41,6 +41,8 @@ powershell -ExecutionPolicy Bypass -File tools\build_native.ps1
 | `app/entry/src/main/cpp/apk_payload_manifest.h` | 按本地 APK 生成的宿主头文件 |
 
 运行时组装脚本拒绝覆盖已有输出目录。再次构建前将需要保留的输出移到仓外。更换 APK 时同步更新本地输入、资源表和清单，避免复用其他版本的文件。
+
+应用默认开启年轻代 GC。已有的 `gc-collection-enabled` 值为 `0` 或上次回收中断时，GC 保持关闭。自动回收仅在应用退到后台、`onStop` 成功且内存达到阈值后触发。每次进入后台最多尝试一次。
 
 默认构建关闭逐指令统计、全堆与类表巡检、触摸跟踪和 GC 目录双查。需要分析这些路径时，在构建前设置 `$env:BANDORI_DIAGNOSTICS = '1'`。恢复默认构建时将其设为 `'0'` 并重新编译。这个选项不改变 GC 的启用策略。
 

@@ -38,6 +38,9 @@ def _install_resource_table(source):
 
 # Optional diagnostic inputs live outside the maintained source tree.
 local_inputs = Path(os.environ.get('BANDORI_LOCAL_INPUTS', BUILD / 'local'))
+prepared_app = os.environ.get('TASK7_LOGIN_PANEL') == '1' and 'BANDORI_LOCAL_INPUTS' not in os.environ
+game_libs = ROOT / 'app/entry/libs/arm64-v8a' if prepared_app else local_inputs
+original_apk = (ROOT / 'app/entry/src/main/resources/rawfile/sdkdex' if prepared_app else local_inputs) / 'base.apk'
 out = BUILD / 'runtime' / os.environ.get('TLS_CANDIDATE_DIR', 'integrated-login-tls-next')
 candidate_label = os.environ.get('TLS_CANDIDATE_LABEL', out.name)
 source = out / 'source'
@@ -124,7 +127,6 @@ _install_resource_table(source)
 # It is opt-in for local diagnostics only; a published build must not do it.
 if os.environ.get('UNITY_PLAYER_PROBE') == '1' and os.environ.get('BG_EMBED_BOOT_CONFIG') == '1':
     print('WARNING: BG_EMBED_BOOT_CONFIG=1 embeds game content into the binary; do not distribute this build.')
-    original_apk = local_inputs / 'base.apk'
     with zipfile.ZipFile(original_apk) as apk:
         member = apk.getinfo('assets/bin/Data/boot.config')
         if not 0 < member.file_size <= 65536:
@@ -735,22 +737,24 @@ if unity_constructor_probe:
     common.append('-DLUNARIA_UNITY_CONSTRUCTOR_PROBE=1')
 if unity_constructor_probe or native_main_load_probe or unity_player_probe:
     common.append('-DLUNARIA_CONSTRUCTOR_CANDIDATE='+json.dumps(candidate_label))
+def stage_game_library(name):
+    # prepare_from_apk already placed these libraries in the app's ABI directory.
+    library = game_libs / name
+    with zipfile.ZipFile(original_apk) as apk:
+        if hashlib.sha256(library.read_bytes()).digest() != hashlib.sha256(apk.read('lib/arm64-v8a/' + name)).digest():
+            raise SystemExit(f'original {name} identity mismatch')
+    if not prepared_app:
+        shutil.copy2(library, out / name)
+
 if unity_preflight or unity_constructor_probe or native_main_load_probe or unity_player_probe:
-    unity_input=local_inputs / 'libunity.so'
-    # Do not silently substitute a Unity Player from a different APK/build.
-    with __import__('zipfile').ZipFile(local_inputs / 'base.apk') as apk:
-        if hashlib.sha256(unity_input.read_bytes()).digest()!=hashlib.sha256(apk.read('lib/arm64-v8a/libunity.so')).digest():
-            raise SystemExit('original libunity identity mismatch')
-    shutil.copy2(unity_input,out/'libunity.so')
+    stage_game_library('libunity.so')
 if il2cpp_preflight or native_main_load_probe or unity_player_probe:
-    il2cpp_input=local_inputs / 'libil2cpp.so'
-    with __import__('zipfile').ZipFile(local_inputs / 'base.apk') as apk:
-        if hashlib.sha256(il2cpp_input.read_bytes()).digest()!=hashlib.sha256(apk.read('lib/arm64-v8a/libil2cpp.so')).digest():
-            raise SystemExit('original libil2cpp identity mismatch')
-    shutil.copy2(il2cpp_input,out/'libil2cpp.so')
-if unity_player_probe:
+    stage_game_library('libil2cpp.so')
+if unity_player_probe and prepared_app:
+    stage_game_library('libcri_ware_unity.so')
+elif unity_player_probe:
     # Preserve the game's actual native media plugin, without relinking it.
-    with zipfile.ZipFile(local_inputs / 'base.apk') as apk:
+    with zipfile.ZipFile(original_apk) as apk:
         cri = apk.read('lib/arm64-v8a/libcri_ware_unity.so')
     if hashlib.sha256(cri).hexdigest() != '389c4f47abcae9dbeaa9a8e5816e8a2fcf43c4555f1ab0ca7c0463c47af2f598':
         raise SystemExit('original CRI plugin identity mismatch')

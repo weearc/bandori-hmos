@@ -36,6 +36,10 @@ try {
 
     Write-Host '=== 4/4 Assemble libsdktrace.so ===' -ForegroundColor Cyan
     $env:TLS_CANDIDATE_DIR = 'local-build'
+    # EntryAbility owns the persistent VM and its background GC window.
+    $env:UNITY_BOOTSTRAP_PROBE = '1'
+    $env:UNITY_PLAYER_PROBE = '1'
+    $env:TASK7_LOGIN_PANEL = '1'
     python tools/build_runtime.py
     if ($LASTEXITCODE -ne 0) { throw 'libsdktrace.so assembly failed' }
 
@@ -49,6 +53,7 @@ try {
     $libs = Join-Path $repo 'app/entry/libs/arm64-v8a'
     New-Item -ItemType Directory -Force -Path $libs | Out-Null
     Copy-Item $so $libs -Force
+    Copy-Item 'build/runtime/local-build/libgame_sqlite.so' $libs -Force
     $target = Join-Path $libs 'libsdktrace.so'
     $hash = (Get-FileHash $target -Algorithm SHA256).Hash.ToLower()
     $size = (Get-Item $target).Length
