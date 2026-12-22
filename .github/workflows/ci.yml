@@ -20,11 +20,11 @@ jobs:
             base=$(basename "$f")
             case "$base" in
               libil2cpp.so|libunity.so|libmain.so|libcri_ware_unity.so|libcrypto_1_1.so|libssl_1_1.so|libblkv.so|libcustom_rules.so)
-                bad="$bad$f"$'\\n' ;;
+                bad="$bad$f"$'\n' ;;
             esac
           done <<< "$(git ls-files '*.so')"
           if [ -n "$(echo "$bad" | tr -d '[:space:]')" ]; then
-            echo 'These files must not be committed:'; printf '%s\\n' "$bad"; exit 1
+            echo 'These files must not be committed:'; printf '%s\n' "$bad"; exit 1
           fi
 
       - name: Refuse APK-derived resource tables and prebuilt runtimes
@@ -49,74 +49,9 @@ jobs:
       - name: Guard self-test (forbidden names must be caught)
         run: |
           set -e
-          artifacts='(\\.apk$|\\.xapk$|\\.obb$|\\.dex$|assets\\.inc$|source-manifest\\.json$|apk_resource_table\\.inc$|\\.smali\\.txt$)'
-          signing='(\\.p12$|\\.p7b$|\\.cer$|\\.keystore$|\\.jks$)'
-          runtimes='(^|/)(apk_resource_table\\.inc|libsdktrace\\.so)
-        run: |
-          set -e
-          mapfile -t libs < <(git ls-files '*.so')
-          if [ ${#libs[@]} -eq 0 ]; then
-            echo 'no committed shared libraries; nothing to scan'
-            exit 0
-          fi
-          python3 tools/verify_no_embedded_assets.py "${libs[@]}"
-
-      - name: Asset generator defaults to no embedding
-        run: |
-          set -e
-          python3 - <<'PY'
-          import pathlib, sys
-          src = pathlib.Path('tools/gen_assets.py').read_text(encoding='utf-8')
-          if 'embed=args.embed and not args.no_embed' not in src:
-              print('gen_assets.py must default to manifest-only output')
-              sys.exit(1)
-          build = pathlib.Path('tools/build_runtime.py').read_text(encoding='utf-8')
-          if "--no-embed" not in build:
-              print('build_runtime.py must call the generator with --no-embed')
-              sys.exit(1)
-          if 'BG_EMBED_BOOT_CONFIG' not in build:
-              print('boot.config embedding must be explicitly gated')
-              sys.exit(1)
-          print('generator defaults OK')
-          PY
-
-      - name: Core GC source compiles standalone
-        run: |
-          set -e
-          # gc_generation.c has no HarmonyOS dependency; compiling it here catches
-          # header drift without needing the full SDK toolchain.
-          gcc -std=c11 -Wall -Wextra -c runtime/vm/gc/gc_generation.c -o /tmp/gc_generation.o
-          echo 'gc_generation.c compiles'
-
-      - name: Python syntax
-        run: |
-          python3 - <<'PY'
-          import compileall, sys
-          ok = True
-          for d in ('tools',):
-              ok = compileall.compile_dir(d, quiet=1) and ok
-          sys.exit(0 if ok else 1)
-          PY
-
-      - name: LICENSE must be the verbatim AGPL header
-        run: |
-          set -e
-          head -1 LICENSE | grep -q 'GNU AFFERO GENERAL PUBLIC LICENSE'
-
-      - name: Third-party notice present
-        run: |
-          set -e
-          grep -q 'MPL-2.0' docs/LEGAL.md
-          grep -q 'PCRE2' docs/LEGAL.md
-          grep -q 'Mbed TLS' docs/LEGAL.md
-          grep -q 'SQLite' docs/LEGAL.md
-
-      - name: YAML self check
-        run: |
-          set -e
-          python3 -c "import yaml,sys; yaml.safe_load(open('.github/workflows/ci.yml',encoding='utf-8'));print('ci.yml parses')"
-
-
+          artifacts='(\.apk$|\.xapk$|\.obb$|\.dex$|assets\.inc$|source-manifest\.json$|apk_resource_table\.inc$|\.smali\.txt$)'
+          signing='(\.p12$|\.p7b$|\.cer$|\.keystore$|\.jks$)'
+          runtimes='(^|/)(apk_resource_table\.inc|libsdktrace\.so)$'
           fail=0
           for name in example.apk example.p12 libsdktrace.so apk_resource_table.inc; do
             if printf '%s\n' "$name" | grep -Eiq "$artifacts|$signing|$runtimes"; then
@@ -194,4 +129,3 @@ jobs:
         run: |
           set -e
           python3 -c "import yaml,sys; yaml.safe_load(open('.github/workflows/ci.yml',encoding='utf-8'));print('ci.yml parses')"
-
