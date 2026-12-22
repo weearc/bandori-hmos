@@ -1,6 +1,13 @@
-# 构建产物
-build/
-outputs/
+# Generated native build inputs and compiler output
+/build/
+**/build/
+**/outputs/
+**/.hvigor/
+**/.hvigor-home/
+**/.cxx/
+**/.preview/
+**/oh_modules/
+**/node_modules/
 *.o
 *.a
 *.obj
@@ -9,83 +16,52 @@ outputs/
 *.hsp
 *.app
 *.har
-.hvigor/
-.hvigor-home/
-.cxx/
-oh_modules/
-node_modules/
-__pycache__/
-*.pyc
+*.pdb
 
-# 本机/IDE
-.idea/
-.claude/
-.DS_Store
-*.log
-
-# 游戏本体与提取物（不得入库）
+# Local APK, extracted libraries and derived resources
 *.apk
 *.xapk
 *.obb
-classes*.dex
-rawfile/sdkdex/*.dex
-rawfile/sdkdex/base.apk
-host/entry/libs/arm64-v8a/libil2cpp.so
-host/entry/libs/arm64-v8a/libunity.so
-host/entry/libs/arm64-v8a/libmain.so
-host/entry/libs/arm64-v8a/libcri_ware_unity.so
-host/entry/libs/arm64-v8a/libcrypto_1_1.so
-host/entry/libs/arm64-v8a/libssl_1_1.so
-host/entry/libs/arm64-v8a/libblkv.so
-host/entry/libs/arm64-v8a/libcustom_rules.so
+*.dex
+*.smali
+*.smali.txt
+/app/entry/libs/
+/app/entry/src/main/resources/rawfile/sdkdex/
+/app/AppScope/resources/base/media/app_icon.png
+/app/entry/src/main/resources/base/media/app_icon.png
+apk_payload_manifest.h
+apk_resource_table.inc
+assets.inc
+source-manifest.json
+metadata_values.inc
+application-metadata-*.json
+apk-resource-report.json
+dex-resource-uses.json
 
-# 签名材料
+# Signing material and developer configuration
 *.p12
 *.p7b
 *.cer
 *.keystore
 *.jks
+*.key
 local.properties
+.env
+.env.*
+.idea/
+.claude/
+.vscode/
+.DS_Store
+Thumbs.db
+__pycache__/
+*.py[cod]
+*.log
 
-# 本地生成（来自用户自备 APK，绝不入库）
-asset-reader-next/assets.inc
-asset-reader-next/source-manifest.json
-sdk-runtime-spike/preserved-template/source/assets.inc
-*.smali.txt
-tls-java-next/analysis/*.smali.txt
-
-# --- locally generated from your own APK (never commit) ---
-apk_payload_manifest.h
-apk_resource_table.inc
-asset-reader-next/assets.inc
-asset-reader-next/source-manifest.json
-**/rawfile/sdkdex/**
-native-probe/entry/libs/arm64-v8a/libil2cpp.so
-native-probe/entry/libs/arm64-v8a/libunity.so
-native-probe/entry/libs/arm64-v8a/libmain.so
-native-probe/entry/libs/arm64-v8a/libcri_ware_unity.so
-
-# --- build outputs ---
-build/
-**/entry/build/
-**/.cxx/
-**/.hvigor/
-**/.hvigor-home/
-*.hap
-*.hsp
-*.app
-
-# third-party build outputs (built by build_pcre2.py / build_native.ps1)
-sdk-init-next/vendor/build-pcre2-16/
-tls-java-next/native/build/
-sqlite-backend-next/build/
-
-# generated from your APK (contains publisher SDK keys)
-package-metadata-next/metadata_values.inc
-login-milestone-next/application-metadata-original.json
-login-milestone-next/application-metadata-typed.json
-# PCRE2 sources are vendored (BSD); only its build output is ignored
-!sdk-init-next/vendor/pcre2-10.45/
-# resource-table generator outputs
-resource-table-next/apk-resource-report.json
-resource-table-next/dex-resource-uses.json
+# Keep private development work out of the published tree
+/tests/
+/batch-validation/
+/evidence/
+/archive/
+/_kept-haps/
+/research/
+/maintenance/

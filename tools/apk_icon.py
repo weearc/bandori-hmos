@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Resolve and extract the launcher icon from a user-supplied Android APK.
 
-Pure Python (struct + zipfile only). It reads AndroidManifest.xml (binary XML)
+Uses the Python standard library. It reads AndroidManifest.xml (binary XML)
 and resources.arsc to find <application android:icon>, then extracts the
 highest-density variant. No network, no full unpack, no execution.
 
@@ -143,16 +143,18 @@ def _png_size(data: bytes):
     return width, height
 
 
-def resolve_icon(apk: Path) -> Optional[tuple]:
-    """Return (zip_entry_name, width, height) for the best icon, or None."""
+def _find_icon(apk: Path) -> Optional[tuple[str, int, int, bytes]]:
+    """Read the highest-density PNG referenced by the application manifest."""
     with zipfile.ZipFile(apk) as archive:
-        names = archive.namelist()
+        names = set(archive.namelist())
         if "AndroidManifest.xml" not in names or "resources.arsc" not in names:
             return None
         manifest = archive.read("AndroidManifest.xml")
         res = archive.read("resources.arsc")
 
         wanted = set(manifest_icon_ids(manifest))
+        if not wanted:
+            return None
         candidates = {}
         strings_pool = None
         for kind, hdr, pos, size in _chunks(res, struct.unpack_from("<H", res, 2)[0], len(res)):
@@ -160,7 +162,7 @@ def resolve_icon(apk: Path) -> Optional[tuple]:
                 strings_pool = _string_pool(res, pos)
                 break
         for res_id, density, vtype, vdata, _pos in arsc_entries(res):
-            if wanted and res_id not in wanted:
+            if res_id not in wanted:
                 continue
             if vtype != TYPE_STRING or strings_pool is None:
                 continue
@@ -171,43 +173,43 @@ def resolve_icon(apk: Path) -> Optional[tuple]:
                 continue
             candidates[path] = max(candidates.get(path, 0), density)
 
-        if candidates:
-            best = max(candidates.items(), key=lambda kv: (kv[1], archive.getinfo(kv[0]).file_size))
-            data = archive.read(best[0])
+        # Never substitute an unrelated square PNG when android:icon is absent.
+        def priority(path):
+            return candidates[path], archive.getinfo(path).file_size
+
+        for path in sorted(candidates, key=priority, reverse=True):
+            data = archive.read(path)
             size = _png_size(data)
             if size:
-                return best[0], size[0], size[1]
-
-        # Fallback: largest square PNG under res/ (works for obfuscated tables).
-        best = None
-        for name in names:
-            if not name.startswith("res/") or not name.lower().endswith(".png"):
-                continue
-            info = archive.getinfo(name)
-            if info.file_size < 2048:
-                continue
-            data = archive.read(name)
-            size = _png_size(data)
-            if not size or size[0] != size[1] or size[0] < 96:
-                continue
-            if best is None or size[0] > best[1]:
-                best = (name, size[0], size[1])
-        if best:
-            return best
+                return path, size[0], size[1], data
     return None
+
+
+def resolve_icon(apk: Path) -> Optional[tuple]:
+    """Return (zip_entry_name, width, height) for the best icon, or None."""
+    found = _find_icon(apk)
+    return found[:3] if found else None
 
 
 def extract_icon(apk: Path, output: Path) -> Optional[tuple]:
     """Write the icon into output (PNG). Returns (entry, width, height)."""
-    found = resolve_icon(apk)
+    found = _find_icon(apk)
     if not found:
         return None
-    entry, width, height = found
-    with zipfile.ZipFile(apk) as archive:
-        data = archive.read(entry)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(data)
-    return entry, width, height
+    output.write_bytes(found[3])
+    return found[:3]
+
+
+def read_icon(apk: Path) -> tuple[str, int, int, bytes]:
+    """Read the PNG referenced by the manifest, or fail before writing outputs."""
+    try:
+        found = _find_icon(apk)
+    except (struct.error, IndexError) as exc:
+        raise ValueError("无法解析 APK 清单或资源表") from exc
+    if not found:
+        raise ValueError("APK 的 android:icon 未指向可解析的 PNG 图标")
+    return found
 
 
 if __name__ == "__main__":
@@ -217,9 +219,11 @@ if __name__ == "__main__":
     parser.add_argument("apk", type=Path)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
-    result = resolve_icon(args.apk)
-    if not result:
-        raise SystemExit("icon not found")
-    print("entry=%s size=%dx%d" % result)
-    if args.out:
-        print(extract_icon(args.apk, args.out))
+    try:
+        entry, width, height, data = read_icon(args.apk)
+        print("entry=%s size=%dx%d" % (entry, width, height))
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_bytes(data)
+    except (KeyError, ValueError, OSError, struct.error, zipfile.BadZipFile) as exc:
+        raise SystemExit(str(exc)) from exc

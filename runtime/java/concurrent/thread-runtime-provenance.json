@@ -1,0 +1,67 @@
+{
+  "commit": "8ed4b75368153f2b9d1174c986e50c8fe87aee59",
+  "license": "MPL-2.0",
+  "upstream_boundaries": [
+    {
+      "file": "dvm.c",
+      "function": "dvm_gil_acquire",
+      "source_line": 4776,
+      "source_file_sha256": "97b8490c6140a5784a5317d6cec9ec4e3e5e71e0ea922d479aff163ee08e8e25"
+    },
+    {
+      "file": "dvm.c",
+      "function": "dvm_gil_release",
+      "source_line": 4860,
+      "source_file_sha256": "97b8490c6140a5784a5317d6cec9ec4e3e5e71e0ea922d479aff163ee08e8e25"
+    },
+    {
+      "file": "dvm.c",
+      "function": "dvm__tstate_reset",
+      "source_line": 4285,
+      "source_file_sha256": "97b8490c6140a5784a5317d6cec9ec4e3e5e71e0ea922d479aff163ee08e8e25"
+    },
+    {
+      "file": "dvm.c",
+      "function": "dvm__tstate_save",
+      "source_line": 4208,
+      "source_file_sha256": "97b8490c6140a5784a5317d6cec9ec4e3e5e71e0ea922d479aff163ee08e8e25"
+    },
+    {
+      "file": "dvm.c",
+      "function": "dvm__tstate_load",
+      "source_line": 4235,
+      "source_file_sha256": "97b8490c6140a5784a5317d6cec9ec4e3e5e71e0ea922d479aff163ee08e8e25"
+    },
+    {
+      "file": "dvm_runtime.c",
+      "function": "bytecode_thread_main",
+      "source_line": 5358,
+      "source_file_sha256": "e0cd9673ef5ccec744122f11a0694a34e2aed47a0ba622a2e9e93e087799967b"
+    },
+    {
+      "file": "dvm_runtime.c",
+      "function": "spawn_bytecode_thread",
+      "source_line": 5432,
+      "source_file_sha256": "e0cd9673ef5ccec744122f11a0694a34e2aed47a0ba622a2e9e93e087799967b"
+    },
+    {
+      "file": "dvm_runtime.c",
+      "function": "ht_run",
+      "source_line": 26416,
+      "source_file_sha256": "e0cd9673ef5ccec744122f11a0694a34e2aed47a0ba622a2e9e93e087799967b"
+    },
+    {
+      "file": "dvm_runtime.c",
+      "function": "ht_getLooper",
+      "source_line": 26386,
+      "source_file_sha256": "e0cd9673ef5ccec744122f11a0694a34e2aed47a0ba622a2e9e93e087799967b"
+    },
+    {
+      "file": "dvm_runtime.c",
+      "function": "looper_loop",
+      "source_line": 29955,
+      "source_file_sha256": "e0cd9673ef5ccec744122f11a0694a34e2aed47a0ba622a2e9e93e087799967b"
+    }
+  ],
+  "adaptation": "Existing interpreter GIL/TLS primitives retained; standalone actual worker queue and lifecycle adapted without desktop ARM/JNI dependencies."
+}

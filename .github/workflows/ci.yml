@@ -66,13 +66,13 @@ jobs:
           set -e
           python3 - <<'PY'
           import pathlib, sys
-          src = pathlib.Path('asset-reader-next/generate.py').read_text(encoding='utf-8')
+          src = pathlib.Path('tools/gen_assets.py').read_text(encoding='utf-8')
           if 'embed=args.embed and not args.no_embed' not in src:
-              print('generate.py must default to manifest-only output')
+              print('gen_assets.py must default to manifest-only output')
               sys.exit(1)
-          build = pathlib.Path('sdk-runtime-spike/build_tls_candidate.py').read_text(encoding='utf-8')
+          build = pathlib.Path('tools/build_runtime.py').read_text(encoding='utf-8')
           if "--no-embed" not in build:
-              print('build_tls_candidate.py must call the generator with --no-embed')
+              print('build_runtime.py must call the generator with --no-embed')
               sys.exit(1)
           if 'BG_EMBED_BOOT_CONFIG' not in build:
               print('boot.config embedding must be explicitly gated')
@@ -85,7 +85,7 @@ jobs:
           set -e
           # gc_generation.c has no HarmonyOS dependency; compiling it here catches
           # header drift without needing the full SDK toolchain.
-          gcc -std=c11 -Wall -Wextra -c sdk-init-next/gc_generation.c -o /tmp/gc_generation.o
+          gcc -std=c11 -Wall -Wextra -c runtime/vm/gc/gc_generation.c -o /tmp/gc_generation.o
           echo 'gc_generation.c compiles'
 
       - name: Python syntax
@@ -93,7 +93,7 @@ jobs:
           python3 - <<'PY'
           import compileall, sys
           ok = True
-          for d in ('tools', 'asset-reader-next', 'resource-table-next', 'sdk-runtime-spike'):
+          for d in ('tools',):
               ok = compileall.compile_dir(d, quiet=1) and ok
           sys.exit(0 if ok else 1)
           PY
@@ -145,13 +145,13 @@ jobs:
           set -e
           python3 - <<'PY'
           import pathlib, sys
-          src = pathlib.Path('asset-reader-next/generate.py').read_text(encoding='utf-8')
+          src = pathlib.Path('tools/gen_assets.py').read_text(encoding='utf-8')
           if 'embed=args.embed and not args.no_embed' not in src:
-              print('generate.py must default to manifest-only output')
+              print('gen_assets.py must default to manifest-only output')
               sys.exit(1)
-          build = pathlib.Path('sdk-runtime-spike/build_tls_candidate.py').read_text(encoding='utf-8')
+          build = pathlib.Path('tools/build_runtime.py').read_text(encoding='utf-8')
           if "--no-embed" not in build:
-              print('build_tls_candidate.py must call the generator with --no-embed')
+              print('build_runtime.py must call the generator with --no-embed')
               sys.exit(1)
           if 'BG_EMBED_BOOT_CONFIG' not in build:
               print('boot.config embedding must be explicitly gated')
@@ -164,7 +164,7 @@ jobs:
           set -e
           # gc_generation.c has no HarmonyOS dependency; compiling it here catches
           # header drift without needing the full SDK toolchain.
-          gcc -std=c11 -Wall -Wextra -c sdk-init-next/gc_generation.c -o /tmp/gc_generation.o
+          gcc -std=c11 -Wall -Wextra -c runtime/vm/gc/gc_generation.c -o /tmp/gc_generation.o
           echo 'gc_generation.c compiles'
 
       - name: Python syntax
@@ -172,7 +172,7 @@ jobs:
           python3 - <<'PY'
           import compileall, sys
           ok = True
-          for d in ('tools', 'asset-reader-next', 'resource-table-next', 'sdk-runtime-spike'):
+          for d in ('tools',):
               ok = compileall.compile_dir(d, quiet=1) and ok
           sys.exit(0 if ok else 1)
           PY

@@ -7,7 +7,7 @@ contains no game bytes: the payload stays inside base.apk.
 
 Usage:
     python tools/gen_payload_manifest.py --apk D:\path\to\your.apk
-    python tools/gen_payload_manifest.py --apk your.apk --out native-probe/entry/src/main/cpp/apk_payload_manifest.h
+    python tools/gen_payload_manifest.py --apk your.apk --out app/entry/src/main/cpp/apk_payload_manifest.h
 
 Then verify it matches the APK you will actually ship:
     python tools/check_payload_manifest.py --apk D:\path\to\your.apk
@@ -74,8 +74,8 @@ def render(apk: pathlib.Path, entries, out: pathlib.Path):
 def main(argv):
     ap = argparse.ArgumentParser(description='Generate apk_payload_manifest.h from an APK')
     ap.add_argument('--apk', help='path to your APK (default: $BG_APK or the bundled rawfile copy)')
-    ap.add_argument('--out', default=str(ROOT / 'native-probe/entry/src/main/cpp/apk_payload_manifest.h'),
-                    help='header to write (default: native-probe/entry/src/main/cpp/apk_payload_manifest.h)')
+    ap.add_argument('--out', default=str(ROOT / 'app/entry/src/main/cpp/apk_payload_manifest.h'),
+                    help='header to write (default: app/entry/src/main/cpp/apk_payload_manifest.h)')
     ap.add_argument('--report', help='optional JSON report path')
     args = ap.parse_args(argv)
     apk = apk_path(args.apk)

@@ -1,91 +1,47 @@
-# 架构说明
+# 架构与维护约定
 
-## 总体
+## 宿主与运行时如何配合
 
-```text
-ArkTS 宿主 (host/)
-  EntryAbility.ets      应用生命周期、窗口、权限、hdc 侧可观测的状态文件
-  Index.ets             UI 与事件面：EGL surface 创建、触摸分发、音频、输入法、RPC 响应
-  cpp/probe.cpp         NAPI：NativeWindow/EGL/音频/网络快照的宿主侧实现
-  cpp/payload.cpp       把宿主能力以 C ABI 暴露给 libsdktrace.so
-      │
-      ▼  (dlopen + dlsym)
-libsdktrace.so（我们自己的运行时，源码在各 *-next 模块）
-  dvm.c / dex.c         DEX 解释器：类加载、解释执行、GC、异常
-  jni_bridge.c          JNI 桥：guest 调 Java → 我们的实现；反射/对象模型
-  elf_loader.c          guest ELF 加载：段映射、重定位、TLS/init_array、GOT 修复
-  unity_player_probe.c  Unity 播放器与生命周期驱动（GIL、线程状态、帧节拍）
-  ssl_runtime.c / tls_client.c / cert_runtime.c   Java TLS + mbedTLS 传输
-  sqlite_runtime.c      SQLite 适配
-  network_runtime.c     ConnectivityManager / 网络状态桥
-  diagnostic_log.c      有界异步日志（worker 独占 IO，热路径只入队）
-      │
-      ▼
-guest：classes*.dex + libil2cpp.so + libunity.so + 游戏自带 so（由用户自备）
-```
+HarmonyOS 工程位于 [app/](../app/)。宿主负责系统资源和页面生命周期，运行时负责执行 DEX、提供 Android 接口、加载原生库和驱动 Unity。两者分别构建，在应用进程内通过动态库接口协作。
 
-## 关键设计约束
+1. [EntryAbility.ets](../app/entry/src/main/ets/entryability/EntryAbility.ets) 读取运行配置，准备本地 APK，调用 `appVmCreate`，并转发前后台与销毁事件。
+2. [Index.ets](../app/entry/src/main/ets/pages/Index.ets) 管理页面和 XComponent。窗口可用后调用 `appVmWindowReady`。
+3. [probe.cpp](../app/entry/src/main/cpp/probe.cpp) 承接 N-API 调用，加载 `libsdktrace.so`，注册宿主回调。应用 VM 路径查找 `sdk_app_vm_run`。
+4. [运行时入口模板](../runtime/vm/bootstrap/strict_runtime.c) 与 [入口变换](../tools/app_vm_transform.py) 共同定义应用 VM 的启动代码。具体入口取决于构建时选择的模式。
+5. [Unity 驱动](../runtime/unity/player/unity_player_probe.c) 与 [JNI 桥](../runtime/native/jni/jni_bridge.c) 连接引擎、对象模型和系统服务。
 
-| 约束 | 原因 |
-|---|---|
-| `moving=0`（GC 不移动对象） | guest 的 ARM64 原生代码直接持有 Java 对象地址，对象一移动就崩 |
-| 热路径零文件 IO | 宿主帧线程/请求线程一旦做 `fsync` 就会拉长帧（曾经因此每 5 秒卡 2.5 秒） |
-| 日志有界（2048 槽 × 4096B + 1MiB 文件 + 1 备份） | 防止诊断本身撑爆内存或磁盘 |
-| GIL 只在必要处持有，且不做阻塞等待 | Java 回调与渲染线程都要抢这把锁 |
-| 页大小只做 4KB 同余的段映射 | 现有 guest 库只满足 4KB；16KB 内核会报 `E-ELF-PAGE-CONGRUENCE` |
+[CMakeLists.txt](../app/entry/src/main/cpp/CMakeLists.txt) 定义宿主的 `probe` 和 `probe_payload` 两个目标。共享头文件以 `runtime/` 为包含根目录。宿主通过 [类型声明](../app/entry/src/main/cpp/types/libprobe/Index.d.ts) 向 ArkTS 暴露原生接口。
 
-## 目录与模块职责
+## 按职责定位源码
 
-| 模块 | 职责 |
-|---|---|
-| `sdk-init-next` | 解释器核心（dvm、dex、GC、线程、Handler、系统属性、资源表、日志） |
-| `native-elf-loader-next` | guest ELF 加载、符号解析、页几何检查、socket 计数、诊断日志 |
-| `native-jni-next` | JNI 环境与调用桥 |
-| `tls-java-next` | Java 侧 TLS（SSLSocket/证书/信任链）与 native TLS 客户端 |
-| `tls-transport-next` | mbedTLS 3.6.7 的裁剪与构建 |
-| `sqlite-backend-next` | SQLite 适配层 |
-| `asset-reader-next` | Unity 的 AssetBundle/资源读取 |
-| `cri-audio-adaptation` | CRIWARE 音频适配 |
-| `unity-jni-bridge` / `unity-batch-validation` | Unity 与 JNI 的桥接与自检 |
-| 其余 `*-next` | 各 Java API 的按需实现（集合、时间、反射、并发、文件、网络等） |
-| `sdk-runtime-spike` | 构建编排（`build_tls_candidate.py`）与保留的基线模板 |
+| 范围 | 子目录 | 从这里开始 |
+| --- | --- | --- |
+| [虚拟机](../runtime/vm/) | `bootstrap`、`dvm`、`include`、`gc`、`memory`、`thread` | [指令执行](../runtime/vm/dvm/dvm.c)、[DEX 解析](../runtime/vm/dvm/dex.c)、[对象目录](../runtime/vm/gc/gc_directory.inc) |
+| [Java 运行库](../runtime/java/) | `lang`、`collections`、`concurrent`、`io`、`util`、`security` | [反射](../runtime/java/lang/reflection_runtime.c)、[线程](../runtime/java/concurrent/thread_runtime.c) |
+| [Android 框架](../runtime/android/) | `app`、`content`、`package`、`system`、`view` | [Activity](../runtime/android/app/activity_runtime.c)、[偏好设置](../runtime/android/content/prefs_runtime.c)、[显示参数](../runtime/android/view/display_runtime.c) |
+| [原生适配](../runtime/native/) | `elf`、`jni`、`compat`、`window`、`media`、`audio`、`bridges` | [ELF 加载](../runtime/native/elf/elf_loader.c)、[窗口](../runtime/native/window/egl_window_runtime.c)、[音频桥](../runtime/native/audio/aaudio_bridge.cpp) |
+| [Unity](../runtime/unity/) | `player`、`input` | [播放器](../runtime/unity/player/unity_player_probe.c)、[触摸事件](../runtime/unity/input/touch_worker.inc) |
+| [网络](../runtime/network/) | `socket`、`http`、`tls` | [网络状态](../runtime/network/socket/network_runtime.c)、[TLS 客户端](../runtime/network/tls/tls_client.c) |
+| [存储与资源](../runtime/storage/) | `assets`、`sqlite` | [资源读取](../runtime/storage/assets/asset_reader.c)、[数据库接口](../runtime/storage/sqlite/sqlite_runtime.c) |
+| [运行时诊断](../runtime/diagnostics/) | 日志、计时和等待状态 | [日志实现](../runtime/diagnostics/diagnostic_log.c)、[帧计时](../runtime/diagnostics/perf_attr.c) |
 
-## 启动时序（简化）
+## 源码如何进入构建
 
-```text
-EntryAbility.onCreate
-  └─ probe.init(): 加载 payload，创建 EGL/NativeWindow
-Index 首帧
-  └─ dlopen(libsdktrace.so) → sdk_main()
-       ├─ 初始化 DVM（类表、GC1 自检、JNI、TLS、SQLite 适配）
-       ├─ elf_loader 映射 guest 的 libil2cpp.so / libunity.so
-       ├─ 解包 rawfile/sdkdex/base.apk → 私有目录（首次）
-       └─ 进入 Unity 的 main loop（mono_ns 开始递增）
-```
+[源码清单](../tools/runtime_sources.py) 集中描述模块目录、临时路径和编译单元。[构建脚本](../tools/build_runtime.py) 从这些目录复制源文件，在本地副本上完成入口变换、头文件生成、编译和链接。
 
-## 内存与对象模型
+| 维护位置 | 组装后的相对路径 |
+| --- | --- |
+| `runtime/vm/dvm/` | `generated/dvm/` |
+| `runtime/vm/include/` | `generated/` |
+| `MODULES` 中的其他目录 | 组装目录顶层，保留文件名 |
+| `third_party/sqlite/sqlite3.h` | `sqlite3.h` |
 
-运行时不自带「整堆扫描」式 GC，而是把对象身份、世代与借用关系做成可判定的数据结构：
+多个模块映射到同一目标文件时会报告冲突。选配入口所需文件由 `OPTIONAL` 标记，按对应模式复制。SQLite 适配库、音频和其他宿主桥库各自构建，不参与上述目录合并。
 
-| 模块 | 职责 |
-|---|---|
-| `gc_directory.inc/.h` | 正向槽位表 + 反向 `body` 地址，内部引用 = `[32 位世代票据 \| 32 位槽号]` |
-| `gc_reverse.inc` | 反向 ID 映射（65,536 桶链式哈希） |
-| `gc_generation.c/.h`、`gc_generation_publish.inc` | 世代发行、发布顺序、槽复用后旧引用失效 |
-| `gc_metrics.h/.inc` | live charge / committed / metadata / 分配与复用计数 |
-| `gc_contract.inc`、`gc_operation.h`、`gc_scope_generation.inc` | 准入契约与作用域借用（pin / borrow / monitor） |
-| `sdk-runtime-spike/overlay/leak_release_candidate.*` | 逐帧临时对象释放（proxy 的 `Object[1]` 与装箱 `Long`） |
+### 添加或修改接口
 
-设计取舍：搬移式 GC 需要根集合完整，而 guest 的 native 侧（引擎自己持有的引用）
-无法从运行时侧枚举。因此本项目不移动对象、不使用整堆 STW，而是：
-
-1. 用世代票据让「带票据的作用域引用」在槽复用后失效——注意 `gen_ref`（64 位，票据+槽号）是
-   作用域引用的类型，普通 `dvm_ref` 仍是 32 位槽号，两种类型并存；票据机制覆盖的是前者，不是全部旧引用；
-2. 用准入契约把「跨分配点使用裸指针」变成可检测的失败；
-3. 对能够确证生命周期的一对逐帧临时对象做显式释放（见 overlay 模块）。
-
-## 观测与诊断
-
-诊断一律走「锁内只取内存快照、锁外格式化与写盘」，帧路径不等待任何导出锁。
-触摸录制使用环形缓冲 + 后台批量写入；帧间隔在 `nativeRender` 返回边界采样。
-设备端可直接读 `leak-release-status.txt` 等 0644 文件，详见 TROUBLESHOOTING。
+- **修改已有实现**时，直接编辑职责目录中的源文件。对组装目录的修改在下次构建时不会保留。
+- **新增运行时模块**时，先选择已有职责目录。需要新子目录时，登记到 `MODULES`。头文件和 `.inc` 随目录复制，新增的 `.c` 还需在相应编译单元清单中登记。编译器按文件主名生成对象文件，避免重复命名。
+- **修改宿主接口**时，一并核对 C++ 导出、ArkTS 声明和调用点。动态库接口还需核对导出名与调用方的 `dlsym` 名称。
+- **更新依赖**时，保留上游版本、许可与来源。适配代码留在对应的 `runtime/` 模块。
+- **维护文档**时，说明当前接口、输入输出和适用条件。独立测试、分析材料、设备采集和逐次排障过程保存在仓库以外。被运行时直接调用的自检随所属模块维护。

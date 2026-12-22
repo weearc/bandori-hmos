@@ -1,207 +1,75 @@
-# 构建手册（从零到可安装的 HAP）
+# 本地构建
 
-本文件的每条命令都在仓库的干净状态下实际执行过（DevEco Studio 6.0.2.130 / hvigor 6.26.9）。
-所有命令以仓库根目录为当前目录（Windows / PowerShell）。
+使用 Windows、PowerShell、Python 3.10 以上版本和带有 HarmonyOS SDK、原生工具链及 Hvigor 的 DevEco Studio。以下命令从仓库根目录执行。编译目标为 arm64-v8a。
 
-## 0. 前置检查
+## 准备输入
 
-```powershell
-# HarmonyOS SDK 自带的 clang
-Test-Path 'C:/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/native/llvm/bin/clang.exe'
-# Python 3.10+
-python --version
-# 设备（安装阶段才需要）
-hdc list targets
-```
-
-SDK 不在默认路径时，改 `tools/build_native.ps1` 顶部的 `$SDK`，以及
-`sdk-init-next/build_pcre2.py`、`tls-java-next/native/build_native.py`、
-`sdk-runtime-spike/build_tls_candidate.py` 顶部同样的常量。
-
-## 0. 先选对宿主工程
-
-仓库里有**两个宿主工程**，构建步骤不同：
-
-| 目录 | 定位 | 说明 |
-|---|---|---|
-| `native-probe/` | **正式入口** | 真机验证、触摸录制、载荷缓存、全部新实现都在这里 |
-| `host/` | 早期工程 | 保留供对照；`probe.cpp` 与 CMake 是独立副本，不含新实现 |
-
-下面的步骤以 `native-probe/` 为准；把命令里的 `native-probe` 换成 `host` 只能得到旧版宿主。
-
-## 1. 取游戏素材（需要你自己的 APK）
+指定本地 APK，使用同一份输入生成应用图标、资源清单和元数据。
 
 ```powershell
-python tools/prepare_from_apk.py --apk D:\path\to\your.apk
+$env:BG_APK = (Resolve-Path -LiteralPath 'D:\path\to\game.apk').Path
+python tools/prepare_from_apk.py --apk $env:BG_APK
+if ($LASTEXITCODE -ne 0) { throw 'APK 准备失败' }
 ```
 
-| 目标路径 | 来源 |
-|---|---|
-| `host/entry/src/main/resources/rawfile/sdkdex/base.apk` | 你的 APK 原样复制 |
-| `host/entry/src/main/resources/rawfile/sdkdex/classes*.dex` | APK 内同名条目 |
-| `host/entry/libs/arm64-v8a/` 下 8 个游戏 so | APK 的 `lib/arm64-v8a/` |
+[准备脚本](../tools/prepare_from_apk.py) 将 APK 和 DEX 写入 `app/entry/src/main/resources/rawfile/sdkdex/`，将选定的游戏动态库写入 `app/entry/libs/arm64-v8a/`。
 
-> 这一步同时会把两个 `app_icon.png` 换成你 APK 里的图标（`--no-icon` 可跳过）。
-> 这一步不做也能构建 unsigned HAP（只是装到设备后无法真正运行游戏）。
+脚本从 Android 清单的 `android:icon` 引用中选择最高密度的可用 PNG，将相同的图标写入 `app/AppScope/resources/base/media/app_icon.png` 和 `app/entry/src/main/resources/base/media/app_icon.png`。应用和启动窗口均引用 `$media:app_icon`。这两个生成文件由 Git 忽略。解析失败时脚本会退出，只有显式指定 `--no-icon` 才会使用仓库中的占位图。
 
-## 2. 编译依赖与运行时
+已准备好同一份 APK 的其他输入时，可单独更新图标，然后重新构建宿主。
+
+```powershell
+python tools/prepare_from_apk.py --apk $env:BG_APK --icon-only
+```
+
+## 编译运行时
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\build_native.ps1
 ```
 
-它依次做四件事：
+[原生构建入口](../tools/build_native.ps1) 依次编译 PCRE2、Mbed TLS、SQLite 适配库，生成应用元数据，组装运行时并生成宿主资源清单。它将 `libsdktrace.so` 复制到正式宿主并调用 [素材检查工具](../tools/verify_no_embedded_assets.py)。
 
-| 阶段 | 命令 | 产物 |
-|---|---|---|
-| PCRE2（UTF-16） | `python sdk-init-next/build_pcre2.py` | `sdk-init-next/vendor/build-pcre2-16/libpcre2-16.a` |
-| mbedTLS 3.6.7 | `python tls-java-next/native/build_native.py` | `tls-java-next/native/build/libmbed*.a` |
-| SQLite 适配层 | 见脚本（编 `sqlite3.o` / `game_sqlite.o`，再链 `.so`） | `sqlite-backend-next/build/libgame_sqlite.so` |
-| 组装运行时 | `python sdk-runtime-spike/build_tls_candidate.py` | `sdk-runtime-spike/build/local-build/libsdktrace.so` |
+工具默认使用 DevEco Studio 的标准安装位置。自定义安装时检查 [PowerShell 入口](../tools/build_native.ps1)、[PCRE2 编译](../tools/build_pcre2.py)、[Mbed TLS 编译](../tools/build_mbedtls.py) 和 [运行时编译](../tools/build_runtime.py) 中的 SDK 路径。
 
-最后把 `libsdktrace.so` 复制到 `host/entry/libs/arm64-v8a/` 并打印 sha256。
+| 本地路径 | 用途 |
+| --- | --- |
+| `build/pcre2/`、`build/mbedtls/`、`build/sqlite/` | 依赖库、头文件与对象文件 |
+| `build/generated/` | APK 索引、应用元数据与资源表报告 |
+| `build/runtime/local-build/source/` | 默认原生构建的临时源码树 |
+| `build/runtime/local-build/` | 原生库、对象文件和构建清单 |
+| `app/entry/src/main/cpp/apk_payload_manifest.h` | 按本地 APK 生成的宿主头文件 |
 
-仓库**不再提供预编译的 `libsdktrace.so`**：两次不同环境的构建产物并不保证一致，且旧的预编译库曾内嵌游戏素材
-（已移除）。请以你自己构建出的哈希为准，并把它记在你的发布说明里：
+运行时组装脚本拒绝覆盖已有输出目录。再次构建前将需要保留的输出移到仓外。更换 APK 时同步更新本地输入、资源表和清单，避免复用其他版本的文件。
 
-```text
-# 构建后自行记录，示例格式
-libsdktrace.so  <大小>  sha256=<你的构建哈希>
-```
-
-构建完请跑一次合规自检（有内嵌素材会返回非 0）：
+可按需使用以下命令单独生成或核对输入。
 
 ```powershell
-python tools/verify_no_embedded_assets.py native-probe\entry\libs\arm64-v8a\libsdktrace.so
+python tools/gen_assets.py --apk $env:BG_APK --no-embed
+python tools/gen_apk_resource_table.py --apk $env:BG_APK --out build/generated/apk_resource_table.inc
+python tools/gen_app_metadata.py --apk $env:BG_APK
+python tools/gen_payload_manifest.py --apk $env:BG_APK
+python tools/check_payload_manifest.py --apk $env:BG_APK
 ```
 
-## 3. 构建 unsigned HAP（已验证）
+## 构建宿主
 
-命令行方式需要 java 在 PATH（DevEco 自带 JBR）：
+在 DevEco Studio 中打开 [app/](../app/)，使用项目的 `entry` 模块。已配置 Hvigor 命令行环境时也可执行以下命令。
 
 ```powershell
-$de = 'C:\Program Files\Huawei\DevEco Studio'
-$env:DEVECO_SDK_HOME = "$de\sdk"
-$env:JAVA_HOME      = "$de\jbr"
-$env:PATH           = "$de\jbr\bin;$de\tools\node;$de\tools\hvigor\bin;" + $env:PATH
-
-cd native-probe
-hvigorw assembleHap --mode module -p product=default
+Push-Location app
+try {
+    hvigorw assembleHap --mode module -p product=default
+} finally {
+    Pop-Location
+}
 ```
 
-```text
-> hvigor Finished :entry:default@PackageHap...
-> hvigor BUILD SUCCESSFUL
-entry-default-unsigned.hap   12.6 MB
-WARN: No signingConfig found for product default   <- 预期，未配置签名
-```
+默认输出目录为 `app/entry/build/default/outputs/default/`。签名配置、证书和设备授权由本地开发者管理。
 
-也可以直接用 DevEco Studio 打开 `host/` 后点 Build → Build Hap(s)。
+## 构建边界
 
-常见失败：
-
-| 报错 | 原因 | 处理 |
-|---|---|---|
-| `spawn java ENOENT` | PATH 里没有 java | 按上面把 `%DEVECO%\jbr\bin` 加进 PATH |
-| `hvigorw` 不存在 | 只用 DevEco 图形界面时 | 用 SDK 自带的 `tools\hvigor\bin\hvigorw.bat` |
-
-## 4. 签名（要装设备才需要）
-
-1. DevEco → File → Project Structure → Signing Configs → 勾选 Automatically generate signature；
-2. 或用自己的 `.p12/.cer/.p7b`（DevEco Sign 面板 / `hap-sign-tool`）。
-
-本仓库 `build-profile.json5` 的 `signingConfigs` 为空，避免带入任何人的证书。
-
-## 5. 安装与首次启动
-
-```powershell
-hdc install -r native-probe\entry\build\default\outputs\default\entry-default-signed.hap
-hdc shell aa start -a EntryAbility -b <bundleName>
-hdc shell hilog | Select-String -Pattern 'E-|FATAL|mono_ns'
-```
-
-首次启动会解包 `base.apk`（约 30–60 秒），之后约 10 秒。
-
-## 6. 验证清单
-
-```powershell
-$D = '/data/app/el2/100/base/<bundleName>/haps/entry/files/sdkdex'
-hdc shell "ls -l $D | head -20"
-hdc file recv "$D/diagnostic-log-status.txt" .
-hdc file recv "$D/connectivity-status.txt" .
-```
-
-- 能到标题页 → `mono_ns` 应该开始递增
-- 进首页 → 若开启采样，检查 `play-stall-frames.csv` 是否出现大于 33ms 的帧
-- 任何 `E-` 开头的日志都先处理（`E-GC1-SELFTEST-FAIL`、`E-ELF-PAGE-CONGRUENCE` 等）
-
-## 7. 图标
-
-`host/entry/src/main/resources/base/media/app_icon.png` 与 `host/AppScope/resources/base/media/app_icon.png`
-是仓库自带的占位图（自制几何图形）。`tools/prepare_from_apk.py` 会自动把它们替换成你 APK 里的图标；
-提交前用 `git checkout -- host/**/app_icon.png` 还原，**不要把游戏图标提交回仓库**。
-也可以手动替换成任意 512×512 PNG。
-
-## 0. 前置：本地生成资源表（不入库）
-
-`asset-reader-next/assets.inc` 由你的 APK 派生，仓库不包含它：
-
-```powershell
-python asset-reader-next/generate.py --apk D:\path\to\your.apk
-# 或
-$env:BG_APK='D:\path\to\your.apk'
-```
-
-若文件缺失，`sdk-runtime-spike/build_tls_candidate.py` 会尝试用 `BG_APK` 或仓库根目录第一个 `*.apk` 自动生成并给出明确报错。
-
-### 关于 `apk_resource_table.inc`
-
-该文件同样由 APK 派生（原 `resources.arsc`，3072 个资源 ID、192 个颜色），**不再入库**：
-
-```powershell
-python resource-table-next/gen_apk_resource_table.py --apk D:\path\to\your.apk --out sdk-init-next/apk_resource_table.inc
-```
-
-没生成也能编译：`platform_runtime.c` 用 `__has_include` 回退到空表，只是 `getIdentifier()` 之类的查询会落空。
-
-### 关于 `sdk-runtime-spike/preserved-template/`
-
-该目录保留**源码级**基线（组装脚本需要的模板文件），但**不再随仓库提供** `libsdktrace.so`：
-
-- 旧基线库内嵌了 81 个来自 APK 的素材条目（合计 663,006 字节），已从仓库移除；
-- 需要基线时请用 `sdk-runtime-spike/build_tls_candidate.py` 自己构建，产物落在
-  `sdk-runtime-spike/build/local-build/libsdktrace.so`；
-- 与旧基线的差异（符号、行为）请以源码为准，不再用二进制哈希做跨环境比较。
-
-### 换 APK 版本
-
-`host/entry/src/main/cpp/apk_payload_manifest.h` 与具体 APK 绑定（size/CRC/每条资产）。换版本前先校验：
-
-```powershell
-python tools/check_payload_manifest.py --apk D:\path\to\your.apk
-```
-
-返回 MISMATCH 就必须为新 APK 重新生成该头文件，否则提取阶段会校验失败。
-
-## 仓库随附的运行时二进制
-
-`host/entry/libs/arm64-v8a/` 内保留**本项目自己代码的垫片与依赖**（AGPL-3.0，共 13 个），随仓库提供，
-让「干净克隆 → 构建」不必先手工准备这些垫片；**运行时本体 `libsdktrace.so` 已从仓库移除**，必须自己构建：
-
-```text
-libsdktrace.so              运行时（DEX 解释器/JNI/ELF/网络/TLS/SQLite 等）
-libgame_sqlite.so           SQLite 适配
-libgame_aaudio_bridge.so    音频桥
-libjnibatch.so / libunitybatch.so     批处理辅助
-libandroid_compat.so / liblog.so      兼容垫片
-libprobe_android_guest.so / libprobe_android_libc.so   guest 侧垫片
-libnested_caller.so / libnested_leaf.so / libnested_skipped.so  dlopen 嵌套测试件
-libunity_spike_loader.so / libspike_original_main.so   早期 spike 件
-```
-
-它们**不含游戏代码**，也不含任何游戏资源；游戏侧 `.so`（`libil2cpp.so` / `libunity.so` / `libmain.so` /
-`libcri_ware_unity.so` / `libcrypto_1_1.so` / `libssl_1_1.so` / `libblkv.so` / `libcustom_rules.so`）
-在 `.gitignore` 中显式排除，必须由使用者从自己的 APK 提供。
-
-需要自行重建运行时：见 `sdk-runtime-spike/build.ps1`、`tools/build_tls_candidate.py`、
-`sqlite-backend-next/build_*.py`，把产物覆盖到 `host/entry/libs/arm64-v8a/` 即可。
+- 运行时入口和选配组件由 [build_runtime.py](../tools/build_runtime.py) 的编译条件决定。宿主所需的配置文件、原生库和动态符号需要与所选构建模式匹配。
+- 选配构建使用的外部文件可以通过 `BANDORI_LOCAL_INPUTS` 指向仓库外的目录。未指定时查找本地 `build/local/`。常规 APK 准备使用 `BG_APK`。
+- [音频桥](../tools/build_audio.ps1) 和 [原生兼容库](../tools/build_compat.py) 有独立构建入口，输出到 `build/bridges/`。主脚本不会自动打包这些独立目标。
+- 编译和打包分别验证构建阶段。应用能否启动和运行还取决于设备、APK 版本及运行时依赖。

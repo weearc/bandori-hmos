@@ -10,8 +10,8 @@ Usage:
     python tools/gen_app_metadata.py --apk D:\path\to\your.apk
 
 Outputs (both git-ignored):
-    login-milestone-next/application-metadata-typed.json
-    package-metadata-next/metadata_values.inc
+    build/generated/application-metadata-typed.json
+    build/generated/metadata_values.inc
 """
 import argparse
 import hashlib
@@ -169,10 +169,10 @@ def main():
         return 2
     records = read_meta_data(apk)
     rows, typed = render(records)
-    inc = ROOT / 'package-metadata-next/metadata_values.inc'
+    inc = ROOT / 'build/generated/metadata_values.inc'
     inc.parent.mkdir(parents=True, exist_ok=True)
     inc.write_text('\n'.join(rows) + '\n', encoding='utf-8')
-    js = ROOT / 'login-milestone-next/application-metadata-typed.json'
+    js = ROOT / 'build/generated/application-metadata-typed.json'
     js.parent.mkdir(parents=True, exist_ok=True)
     js.write_text(json.dumps({
         'source_apk_sha256': hashlib.sha256(apk.read_bytes()).hexdigest(),

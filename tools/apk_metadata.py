@@ -12,7 +12,7 @@ def apk_path(explicit=None):
     if explicit:
         return Path(explicit).resolve()
     return Path(os.environ.get('BG_APK',
-        str(ROOT / 'native-probe/entry/src/main/resources/rawfile/sdkdex/base.apk'))).resolve()
+        str(ROOT / 'app/entry/src/main/resources/rawfile/sdkdex/base.apk'))).resolve()
 
 def sampled_key(path):
     size = path.stat().st_size

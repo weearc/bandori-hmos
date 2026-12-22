@@ -24,7 +24,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 from apk_metadata import sampled_key, version  # noqa: E402
 
-DEFAULT_HEADER = ROOT / 'native-probe/entry/src/main/cpp/apk_payload_manifest.h'
+DEFAULT_HEADER = ROOT / 'app/entry/src/main/cpp/apk_payload_manifest.h'
 
 
 def read_manifest(path: pathlib.Path):
