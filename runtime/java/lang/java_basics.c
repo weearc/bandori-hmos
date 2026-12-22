@@ -20,7 +20,6 @@ extern int sdk_trace_fprintf(FILE*,const char*,...);
 dvm_ref java_basics_boolean_box(struct dvm *v,int value);
 enum {PAY_LIST=1,PAY_ITER,PAY_ATOMIC_BOOL,PAY_BOOLEAN,PAY_TLS,PAY_TIMEUNIT,PAY_ATOMIC_INT,PAY_FLOAT,PAY_DOUBLE,PAY_CHARACTER};
 struct boxed_integer {int32_t value;};
-struct boxed_long {int64_t value;};
 /* One pinned cache per VM; never reuse a numeric guest ref in another VM. */
 struct integer_cache {struct dvm *vm;dvm_ref refs[256],long_refs[256];struct integer_cache *next;};
 static struct integer_cache *integer_caches;
@@ -1068,13 +1067,23 @@ static bool java_basics_call_gc4_operation(struct dvm *v,const char *c,const cha
    }
    struct dvm_class *cls=dvm_find_class_or_external(v,"java/lang/Long");dvm_ref ref=dvm_new_object(v,cls);
    if(!ref){dvm__throw(v,"java/lang/OutOfMemoryError","Long.valueOf");return true;}
-   struct boxed_long *box=calloc(1,sizeof *box);if(!box){dvm__discard_temporary(v,ref);dvm__throw(v,"java/lang/OutOfMemoryError","Long.valueOf payload");return true;}
-   box->value=a[0].j;dvm__obj(v,ref)->data=box;dvm__obj(v,ref)->data_destroy=boxed_destroy;
+   struct dvm_object *o=dvm__obj(v,ref);
+   if(!o)return true;
+   /* Non-cached values, including frame timestamps, have a private payload.
+    * Keep the wrapper type tag for GC and ownership checks. */
+   struct boxed_long *box=slot?calloc(1,sizeof *box):&o->inline_data.boxed;
+   if(!box){dvm__discard_temporary(v,ref);dvm__throw(v,"java/lang/OutOfMemoryError","Long.valueOf payload");return true;}
+   box->value=a[0].j;o->data=box;o->data_destroy=boxed_destroy;
    if(slot){*slot=ref;dvm_pin(v,ref);}out->l=ref;return true;
   }
   if(ctor){
-   const dvm_ref gc4_ref_o=(self); if(!gc_operation_admit(v,gc4_ref_o))return true;if(!dvm__obj(v,gc4_ref_o)){dvm__throw(v,"java/lang/NullPointerException","Long receiver");return true;}
-   free(dvm__obj(v,gc4_ref_o)->data);struct boxed_long *box=calloc(1,sizeof *box);if(!box){dvm__throw(v,"java/lang/OutOfMemoryError","Long payload");return true;}box->value=a[0].j;dvm__obj(v,gc4_ref_o)->data=box;dvm__obj(v,gc4_ref_o)->data_destroy=boxed_destroy;return true;
+   struct dvm_object *o;
+   if(!gc_operation_lookup(v,self,&o))return true;
+   if(!o){dvm__throw(v,"java/lang/NullPointerException","Long receiver");return true;}
+   if(o->data==&o->inline_data.boxed){o->inline_data.boxed.value=a[0].j;return true;}
+   struct boxed_long *box=calloc(1,sizeof *box);
+   if(!box){dvm__throw(v,"java/lang/OutOfMemoryError","Long payload");return true;}
+   box->value=a[0].j;free(o->data);o->data=box;o->data_destroy=boxed_destroy;return true;
   }
   struct boxed_long box_snapshot;struct boxed_long *box=boxed_long_copy(v,self,&box_snapshot)?&box_snapshot:NULL;if(!box){dvm__throw(v,"java/lang/IllegalStateException","Long not initialized");return true;}
   if(value){

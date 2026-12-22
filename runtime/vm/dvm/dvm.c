@@ -431,11 +431,15 @@ bool dvm_heap_header_count_class(struct dvm *vm,const char *name,uint32_t *count
  *count=heap_header_count_class(vm,name);return true;
 }
 
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
 static void gc_fast_allocation_poll(struct dvm *,bool);
+#endif
 static dvm_ref heap_alloc(struct dvm *vm)
 {
    atomic_fetch_add_explicit(&gen_heap_attempts,1,memory_order_relaxed);
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
    gc_fast_allocation_poll(vm,false);
+#endif
    if (vm->free_head) {
       dvm_ref r = vm->free_head;
       struct dvm_object *o = heap_slot(vm, r);
@@ -488,17 +492,15 @@ void dvm_unpin(struct dvm *vm, dvm_ref ref)
    (void)dvm_gc_unpin_checked(vm,ref);
 }
 
-/* No collector.  The VM runs short bursts of app glue code (an activity
- * callback, a lifecycle hook) between returns to native code, and the heap is
- * freed with the VM.  A collector would have to trace the guest's JNI handle
- * table as well, which the stub layer does not model; getting that wrong
- * would free objects the game still holds.  Objects are reclaimed only where
- * the VM can prove it: string temporaries created and dropped inside one
- * builtin. */
+/* The generated arm64 header includes GC metadata. Inline storage must
+ * not increase the stride of the entire guest heap. */
+_Static_assert(sizeof(struct dvm_object) == 192, "unexpected guest object size");
 static void object_data_destroy(struct dvm_object *o)
 {
-   if (o->data_destroy) o->data_destroy(o->data_owner ? o->data_owner : o->data);
-   else free(o->data);
+   if (o->data != &o->inline_data) {
+      if (o->data_destroy) o->data_destroy(o->data_owner ? o->data_owner : o->data);
+      else free(o->data);
+   }
    o->data = NULL;
    o->data_destroy = NULL;
    o->data_owner = NULL;
@@ -667,16 +669,22 @@ dvm_ref dvm_new_array(struct dvm *vm, char elem, const char *elem_desc, uint32_t
    snprintf(desc, sizeof desc, "[%s", elem_desc ? elem_desc : "I");
    struct dvm_class *cls = dvm__class_by_desc(vm, desc);
    size_t bytes = (size_t)length * (size_t)dvm__elem_width(elem);
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
    if(bytes>=VM_EXTERNAL_THRESHOLD)gc_fast_allocation_poll(vm,true);
+#endif
    dvm_ref r = heap_alloc(vm);
    if (!r) return 0;
    struct dvm_object *o = heap_slot(vm, r);
    o->cls = cls;
    o->kind = DVM_OBJ_ARRAY;
-   heap_creation_note(vm,cls,sizeof *o+bytes);
+   bool inline_element = elem == 'L' && length == 1;
+   heap_creation_note(vm,cls,sizeof *o+(inline_element ? 0 : bytes));
    o->length = length;
    o->elem_kind = elem;
-   if(bytes>=VM_EXTERNAL_THRESHOLD){
+   if (inline_element) {
+      o->inline_data.element = 0;
+      o->data = &o->inline_data.element;
+   } else if(bytes>=VM_EXTERNAL_THRESHOLD){
       dvm_large_allocation_note(bytes,(uintptr_t)__builtin_return_address(0));
       o->data=vm_external_calloc(bytes);
       FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/large-alloc.txt","a");
@@ -4049,7 +4057,9 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
                     m->cls->name, m->name);
          goto exception;
       }
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
       if((vm->steps&4095u)==0)gc_fast_debug_poll(vm);
+#endif
 #if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(BANDORI_DIAGNOSTICS)
       json_hot_tick(vm,m);
 #endif
@@ -6152,7 +6162,16 @@ bool dvm__sched_trace_for(const char *class_name)
 static int drain_pending(struct dvm *vm, bool nested)
 {
    if (dvm_is_stopping(vm)) return 0;
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
    gc_fast_debug_poll(vm);
+#elif defined(BANDORI_DIAGNOSTICS)
+   static uint64_t last_observer_poll;
+   uint64_t now=dvm__now_ms();
+   if(now-last_observer_poll>=100&&!perf_frame_in_progress()){
+      last_observer_poll=now;
+      gil_observe_poll(vm);
+   }
+#endif
    dvm_nsd_poll(vm);
    dvm_alarm_poll(vm);
    if (!vm->npending) return 0;

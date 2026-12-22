@@ -1243,7 +1243,7 @@ struct SdkTraceJob {
     bool appOwner=false;
 };
 static std::atomic<bool> sdkTraceBusy{false};
-static std::atomic<bool> appVmBusy{false},appWindowReady{false},appForeground{false},appDestroyRequested{false};
+static std::atomic<bool> appVmBusy{false},appWindowReady{false},appDestroyRequested{false};
 static std::atomic<int> loadingStage{0}; // 1: dlopen entered, 2: runtime loaded / engine entered.
 static napi_value LoadingStatus(napi_env env,napi_callback_info) {
     unsigned long long submissions=0;
@@ -1271,6 +1271,15 @@ static void AppVmSignal(const char* symbol,int value=0) {
         auto fn=reinterpret_cast<void(*)(int)>(dlsym(runtime,symbol));if(fn)fn(value);
     }else {auto fn=reinterpret_cast<void(*)()>(dlsym(runtime,symbol));if(fn)fn();}
 }
+// Serialize startup replay with EntryAbility callbacks. Until the first
+// explicit callback there is no visibility state to replay.
+static void PublishAppVisibility(int value=-1) {
+    static std::mutex visibilityLock;
+    static int current=-1;
+    std::lock_guard<std::mutex> guard(visibilityLock);
+    if(value>=0)current=value;
+    if(current>=0)AppVmSignal("sdk_app_vm_set_foreground",current);
+}
 static napi_value AppVmWindowReady(napi_env env,napi_callback_info) {
     appWindowReady.store(true);AppVmSignal("sdk_app_vm_window_ready");return Str(env,"window-ready");
 }
@@ -1285,9 +1294,10 @@ static napi_value AppVmHeartbeat(napi_env env,napi_callback_info) {
 }
 static napi_value AppVmForeground(napi_env env,napi_callback_info info) {
     size_t argc=1;napi_value args[1];bool value=false;
-    napi_get_cb_info(env,info,&argc,args,nullptr,nullptr);
-    if(argc==1)napi_get_value_bool(env,args[0],&value);
-    appForeground.store(value);AppVmSignal("sdk_app_vm_set_foreground",value?1:0);
+    if(napi_get_cb_info(env,info,&argc,args,nullptr,nullptr)!=napi_ok||argc!=1||napi_get_value_bool(env,args[0],&value)!=napi_ok){
+        napi_throw_type_error(env,nullptr,"Expected foreground boolean");return nullptr;
+    }
+    PublishAppVisibility(value?1:0);
     OH_LOG_Print(LOG_APP,LOG_INFO,0xFF00,"NativeProbeLife","APP_VM foreground=%{public}d",value?1:0);
     return Str(env,value?"foreground":"background");
 }
@@ -1533,7 +1543,7 @@ static void ExecuteSdkTrace(napi_env,void* data) {
         if(!setWebHost){job->output="SDK_LOGIN_TRACE\nRESULT Cookie/UA host ABI unavailable";return;}
         setWebHost(RequestWebPlatform);
         if(job->appOwner) {
-            AppVmSignal("sdk_app_vm_set_foreground",appForeground.load()?1:0);
+            PublishAppVisibility();
             if(appWindowReady.load())AppVmSignal("sdk_app_vm_window_ready");
             if(appDestroyRequested.load())AppVmSignal("sdk_app_vm_destroy_request");
         }

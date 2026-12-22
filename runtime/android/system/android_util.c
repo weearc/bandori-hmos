@@ -17,6 +17,7 @@
  * delegates every accessor, so keySet()/values() are backed views. */
 #include "android_util.h"
 #include "collections.h"
+#include "gc_runtime.h"
 #include "java_basics.h"
 #include "string_runtime.h"
 #include <stdlib.h>
@@ -73,9 +74,9 @@ struct pair_box { struct dvm *vm; dvm_ref first,second; };
 static void pair_box_destroy(void *p){
  struct pair_box *b=p;
  if(!b)return;
- if(b->vm){
-  if(b->first)dvm_unpin(b->vm,b->first);
-  if(b->second)dvm_unpin(b->vm,b->second);
+ if(b->vm&&!b->vm->gc_destroying){
+  if(b->first)(void)dvm_gc_release_owned_pin(b->vm,b->first);
+  if(b->second)(void)dvm_gc_release_owned_pin(b->vm,b->second);
  }
  free(b);
 }
@@ -261,8 +262,24 @@ struct content_values { struct dvm *vm; dvm_ref map; };
 static void values_destroy(void *p){
  struct content_values *c=p;
  if(!c)return;
- if(c->vm&&c->map)dvm_unpin(c->vm,c->map);
+ if(c->vm&&!c->vm->gc_destroying&&c->map)(void)dvm_gc_release_owned_pin(c->vm,c->map);
  free(c);
+}
+int android_util_gc_payload(struct dvm *v,struct dvm_object *o,dvm_gc_visit_fn visit,void *user){
+ if(o->data_destroy==pair_box_destroy){
+  struct pair_box *b=o->data;
+  if(!b||b->vm!=v)return DVM_GC_PAYLOAD_INVALID;
+  /* Guest writes can change the separately traced fields without changing the box's pins. */
+  if(visit){visit(&b->first,user);visit(&b->second,user);}
+  return DVM_GC_PAYLOAD_REFS;
+ }
+ if(o->data_destroy==values_destroy){
+  struct content_values *c=o->data;
+  if(!c||c->vm!=v||!c->map)return DVM_GC_PAYLOAD_INVALID;
+  if(visit)visit(&c->map,user);
+  return DVM_GC_PAYLOAD_REFS;
+ }
+ return DVM_GC_PAYLOAD_UNKNOWN;
 }
 static bool values_map(struct dvm *v,dvm_ref self,dvm_ref *map){
  struct dvm_object *o=dvm__obj(v,self);

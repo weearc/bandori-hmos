@@ -1,6 +1,7 @@
 #include "simple_date_format.h"
 #include "java_basics.h"
 #include "small_boxes.h"
+#include "gc_runtime.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -23,10 +24,21 @@ static void sdf_value_destroy(void *p)
 {
    struct sdf_value *s = p;
    if (!s) return;
-   if (s->vm && s->locale) dvm_unpin(s->vm, s->locale);
+   if (s->locale && !s->vm->gc_destroying)
+      (void)dvm_gc_release_owned_pin(s->vm, s->locale);
    free(s->pattern);
    s->magic = 0;
    free(s);
+}
+
+int simple_date_format_gc_payload(struct dvm *v, struct dvm_object *o,
+                                  dvm_gc_visit_fn visit, void *user)
+{
+   if (o->data_destroy != sdf_value_destroy) return DVM_GC_PAYLOAD_UNKNOWN;
+   struct sdf_value *s = o->data;
+   if (s->magic != SDF_MAGIC || s->vm != v) return DVM_GC_PAYLOAD_INVALID;
+   if (visit && s->locale) visit(&s->locale, user);
+   return DVM_GC_PAYLOAD_REFS;
 }
 
 static struct sdf_value *sdf_value_of(struct dvm *v, dvm_ref ref)
@@ -328,13 +340,7 @@ static bool sdf_attach(struct dvm *v, dvm_ref self, const char *pattern,
       return false;
    }
    if (o->data_destroy == sdf_value_destroy) {
-      struct sdf_value *old = o->data;
-      if (old) {
-         if (old->vm && old->locale) dvm_unpin(old->vm, old->locale);
-         free(old->pattern);
-         old->magic = 0;
-         free(old);
-      }
+      sdf_value_destroy(o->data);
       o->data = NULL;
       o->data_destroy = NULL;
    }
@@ -351,10 +357,11 @@ static bool sdf_attach(struct dvm *v, dvm_ref self, const char *pattern,
    s->magic = SDF_MAGIC;
    s->vm = v;
    s->pattern = copy;
-   if (locale) {
-      dvm_pin(v, locale);
-      s->locale = locale;
+   if (locale && !dvm_gc_pin_checked(v, locale)) {
+      sdf_value_destroy(s);
+      return false;
    }
+   s->locale = locale;
    o->data = s;
    o->data_destroy = sdf_value_destroy;
    o->data_owner = NULL;

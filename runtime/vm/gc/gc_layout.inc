@@ -243,16 +243,35 @@ extern int battery_gc_payload(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,v
 extern int observable_gc_payload(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *) __attribute__((weak));
 extern int content_gc_payload(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *) __attribute__((weak));
 extern int view_motion_gc_payload(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *) __attribute__((weak));
+extern int date_gc_payload(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *) __attribute__((weak));
+extern int simple_date_format_gc_payload(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *) __attribute__((weak));
+extern int latch_gc_payload(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *) __attribute__((weak));
+extern int priority_queue_gc_payload(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *) __attribute__((weak));
+extern int android_util_gc_payload(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *) __attribute__((weak));
+extern int toast_gc_payload(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *) __attribute__((weak));
+extern int jce_gc_payload(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *) __attribute__((weak));
 int dvm_gc_payload_visit(struct dvm *vm,struct dvm_object *o,dvm_gc_visit_fn visit,void *user){
  if(!o)return DVM_GC_PAYLOAD_INVALID;
  if(!dvm_gc_payload_requires_visitor(o))return DVM_GC_PAYLOAD_ATOMIC;
- int (*providers[])(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *)={battery_gc_payload,observable_gc_payload,content_gc_payload,view_motion_gc_payload,locale_gc_payload,filter_gc_payload,text_view_gc_payload,concurrent_gc_payload,lock_gc_payload,discovery_gc_payload,android_basics_gc_payload,executor_gc_payload,weak_gc_payload,throwable_gc_payload,asset_gc_payload,metadata_gc_payload,surface_gc_payload,raf_gc_payload,lru_gc_payload,thread_runtime_gc_payload,network_gc_payload,json_gc_payload,collections_gc_payload,java_basics_gc_payload,reflection_gc_payload,io_gc_payload,set_gc_payload,list_views_gc_payload,small_boxes_gc_payload,enum_gc_payload,file_gc_payload,prefs_gc_payload,uri_gc_payload,bundle_gc_payload,intent_gc_payload,sqlite_gc_payload,platform_gc_payload,cert_gc_payload,socket_gc_payload,ssl_gc_payload,response_fixture_gc_payload};
- /* These three visitors recognize only their own file-local destructor
-  * functions, and still validate the payload on every invocation. Prioritize
-  * common producers; no class/category-only cache can bypass validation. */
- int (*fast[])(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *)={java_basics_gc_payload,reflection_gc_payload,collections_gc_payload};
- for(unsigned i=0;i<3;i++)if(fast[i]){int kind=fast[i](vm,o,visit,user);if(kind!=DVM_GC_PAYLOAD_UNKNOWN)return kind;}
- for(size_t i=0;i<sizeof providers/sizeof providers[0];i++)if(providers[i]){int kind=providers[i](vm,o,visit,user);if(kind!=DVM_GC_PAYLOAD_UNKNOWN)return kind;}
+ /* Most frequent payloads first. Each provider validates its own layout. */
+ static int (*const providers[])(struct dvm *,struct dvm_object *,dvm_gc_visit_fn,void *)={
+  java_basics_gc_payload,reflection_gc_payload,collections_gc_payload,view_motion_gc_payload,
+  date_gc_payload,simple_date_format_gc_payload,latch_gc_payload,priority_queue_gc_payload,
+  android_util_gc_payload,toast_gc_payload,jce_gc_payload,battery_gc_payload,observable_gc_payload,
+  content_gc_payload,locale_gc_payload,filter_gc_payload,text_view_gc_payload,
+  concurrent_gc_payload,lock_gc_payload,discovery_gc_payload,android_basics_gc_payload,
+  executor_gc_payload,weak_gc_payload,throwable_gc_payload,asset_gc_payload,
+  metadata_gc_payload,surface_gc_payload,raf_gc_payload,lru_gc_payload,
+  thread_runtime_gc_payload,network_gc_payload,json_gc_payload,io_gc_payload,
+  set_gc_payload,list_views_gc_payload,small_boxes_gc_payload,enum_gc_payload,
+  file_gc_payload,prefs_gc_payload,uri_gc_payload,bundle_gc_payload,
+  intent_gc_payload,sqlite_gc_payload,platform_gc_payload,cert_gc_payload,
+  socket_gc_payload,ssl_gc_payload,response_fixture_gc_payload,
+ };
+ for(size_t i=0;i<sizeof providers/sizeof providers[0];i++)if(providers[i]){
+  int kind=providers[i](vm,o,visit,user);
+  if(kind!=DVM_GC_PAYLOAD_UNKNOWN)return kind;
+ }
  return DVM_GC_PAYLOAD_UNKNOWN;
 }
 

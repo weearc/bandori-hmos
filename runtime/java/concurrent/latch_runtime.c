@@ -1,5 +1,6 @@
 #include "latch_runtime.h"
 #include "java_basics.h"
+#include "gc_operation.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -22,6 +23,10 @@ typedef struct {pthread_mutex_t mutex;pthread_cond_t cond;int count;
 typedef latch latch_state;
 static void latch_free(void *p){
  latch *l=p;if(!l)return;pthread_cond_destroy(&l->cond);pthread_mutex_destroy(&l->mutex);free(l);
+}
+int latch_gc_payload(struct dvm *v,struct dvm_object *o,dvm_gc_visit_fn visit,void *user){
+ (void)v;(void)visit;(void)user;
+ return o->data_destroy==latch_free?DVM_GC_PAYLOAD_ATOMIC:DVM_GC_PAYLOAD_UNKNOWN;
 }
 static latch *latch_of(struct dvm *v,dvm_ref self){
  struct dvm_object *o=dvm__obj(v,self);return o&&o->data_destroy==latch_free?o->data:NULL;
@@ -76,7 +81,11 @@ static bool await_latch(struct dvm *v,latch *l,long timeout_ms,union dvm_value *
 bool latch_runtime_call(struct dvm *v,const char *c,const char *m,const char *sig,dvm_ref self,const union dvm_value *a,int n,union dvm_value *out){
  (void)n;
  if(strcmp(c,"java/util/concurrent/CountDownLatch"))return false;
+ /* Keep the receiver borrowed while await drops the GIL, including direct calls. */
+ struct gc_operation op __attribute__((cleanup(gc_operation_end)));
+ if(!gc_operation_begin(v,&op))return true;
  struct dvm_object *o=self?dvm__obj(v,self):NULL;latch *l=o&&o->data_destroy==latch_free?o->data:NULL;
+ if(!o){dvm__throw(v,"java/lang/NullPointerException","CountDownLatch receiver");return true;}
  if(IS("<init>","(I)V")){
   if(l){dvm__throw(v,"java/lang/IllegalStateException","CountDownLatch already initialized");return true;}
   if(a[0].i<0){dvm__throw(v,"java/lang/IllegalArgumentException","count < 0");return true;}

@@ -65,6 +65,19 @@ static bool gc_young_only=true,gc_young_selftested;
 static unsigned gc_fast_poll;
 static uint64_t gc_fast_last,gc_fast_handoffs,gc_fast_last_unknown,gc_fast_last_quarantine,gc_fast_last_handoffs;
 static struct dvm *gc_fast_vm;
+#ifdef LUNARIA_TASK7_LOGIN_PANEL
+extern uint64_t sdk_app_vm_background_epoch(void);
+/* Only the stopped app owner opens a window. An input or render thread can
+ * never infer permission from an unusually long gap between frames. */
+static uint64_t gc_background_epoch;
+static bool gc_window_current(void){
+ return gc_background_epoch&&sdk_app_vm_background_epoch()==gc_background_epoch;
+}
+#else
+static bool gc_window_current(void){return true;}
+#endif
+/* Check visibility in batches while marking. Once sweep starts it must finish. */
+static bool gc_mark_cancelled(size_t index){return !(index%256)&&!gc_window_current();}
 static pthread_t gc_fast_owner;
 static uint64_t gc_fast_owner_acquired_ns;
 void dvm_gc_fast_retention_counts(uint64_t *c,uint64_t *q,uint64_t *h){
@@ -105,15 +118,17 @@ static bool gc_fast_class_retention(struct gc_fast_mark *s,struct dvm_class *cls
  if(entry){entry->retention_known=true;entry->retention=retain;}return retain;
 }
 static void gc_fast_classify(struct gc_fast_mark *s,struct dvm_object *o){
+ if(!dvm_gc_payload_requires_visitor(o))return;
  struct gc_operation_pin gc6_owner __attribute__((cleanup(gc_operation_pin_end)));
  if(!gc_operation_pin_begin(s->vm,&gc6_owner,o)){s->failed=true;s->failure="classify_owner_pin";return;}
  o=gc_peek_object(s->vm,gc6_owner.ref);
- if(!dvm_gc_payload_requires_visitor(o))return;
  int kind=dvm_gc_payload_visit(s->vm,o,NULL,NULL);
  unsigned category=kind==DVM_GC_PAYLOAD_ATOMIC?0:kind==DVM_GC_PAYLOAD_REFS?1:2;
  if(category==0)++s->atomic;else if(category==1)++s->refs;else{++s->unknown;s->retain_all=true;if(!s->retain_reason)s->retain_reason="unknown_payload_transitive_extent";}
+#ifdef BANDORI_DIAGNOSTICS
  struct gc_fast_class_count *entry=gc_fast_class_entry(s,o->cls);if(!entry)return;
  ++entry->count[category];entry->destructor[category]=(uintptr_t)o->data_destroy;
+#endif
 }
 /* Linear heap pass, hash aggregation, and diagnostic IO with GIL RELEASED.
  * The previous nclasses*heap_size inventory added ~400ms of hidden STW. */
@@ -206,6 +221,7 @@ static bool gc_fast_native_stack(struct gc_fast_mark *s){
  /* Same conservative intervals as the old 6*heap range sort, including
   * overlapping owners and native interior array/string/slot pointers. */
  for(dvm_ref r=1;r<=s->capacity;r++){
+  if(gc_mark_cancelled(r))return false;
   struct dvm_object *o=gc_peek_object(s->vm,r);if(!o)continue;
   if(s->young_only&&(o->gc_flags&DVM_GC_OLD))continue; /* old addresses need no retention; old edges are scanned separately */
   gc_native_interval(s,words,unique,o,sizeof *o,r);
@@ -248,20 +264,36 @@ static void gc_fast_configuration(struct dvm *vm,bool force){
  gc_young_only=young_flag==1;
  FILE *f=fopen(GC_FAST_DIR "gc-collection-enabled","r");int flag=0;
  if(f){(void)fscanf(f,"%d",&flag);fclose(f);}
- else if(errno==ENOENT&&!gc_fast_rollback_latched){f=fopen(GC_FAST_DIR "gc-collection-enabled","wx");if(f){flag=0;fputs("0\n",f);fclose(f);}}
+ else if(errno==ENOENT&&!gc_fast_rollback_latched){
+  /* Only the app has a confirmed stopped window. Keep standalone probes
+   * opt-in and respect existing off settings, including crash rollback. */
+#ifdef LUNARIA_TASK7_LOGIN_PANEL
+  flag=1;
+#endif
+  f=fopen(GC_FAST_DIR "gc-collection-enabled","wx");
+  if(f){fprintf(f,"%d\n",flag);fclose(f);}
+  else flag=0;
+ }
  bool enabled=flag==1&&!gc_fast_rollback_latched;
+#ifdef BANDORI_DIAGNOSTICS
  static pid_t status_pid;static int status_flag=-1;
  if(status_pid!=getpid()||status_flag!=flag){
   FILE *status=fopen(GC_FAST_DIR "gc-control-status.csv",status_pid==getpid()?"a":"w");
   if(status){if(status_pid!=getpid())fputs("pid,mono_ms,requested_flag,latched_rollback,enabled_before,requested_enabled\n",status);fprintf(status,"%d,%llu,%d,%d,%d,%d\n",getpid(),(unsigned long long)dvm__now_ms(),flag,gc_fast_rollback_latched,gc_fast_enabled,enabled);fclose(status);}
   status_pid=getpid();status_flag=flag;
  }
+#endif
  if(enabled!=gc_fast_enabled){
   fprintf(stderr,"GC_FAST_CONFIG pid=%d mono_ms=%llu collection_enabled=%d moving_enabled=0\n",getpid(),(unsigned long long)dvm__now_ms(),enabled);
-  if(enabled){f=fopen(GC_FAST_DIR "gc-collection-dirty","w");if(!f)enabled=false;else{bool written=fprintf(f,"%d\n",getpid())>0;bool flushed=fflush(f)==0;bool closed=fclose(f)==0;enabled=written&&flushed&&closed;}}
-  else unlink(GC_FAST_DIR "gc-collection-dirty");
   gc_fast_enabled=enabled;
  }
+}
+/* A normal background process eviction between cycles is not a GC crash. */
+static bool gc_cycle_begin(void){
+ FILE *f=fopen(GC_FAST_DIR "gc-collection-dirty","w");
+ if(!f)return false;
+ bool written=fprintf(f,"%d\n",getpid())>0;
+ return fclose(f)==0&&written;
 }
 extern bool activity_runtime_gc_visit_owner(struct dvm *,dvm_ref,dvm_gc_visit_fn,void *) __attribute__((weak));
 extern bool android_basics_gc_visit_owner(struct dvm *,dvm_ref,dvm_gc_visit_fn,void *) __attribute__((weak));
@@ -308,7 +340,7 @@ static size_t gc_young_object_bytes(const struct dvm_object *o){
  if(o->slots&&o->cls&&o->cls->islots>0)n+=(size_t)o->cls->islots*sizeof(union dvm_value);
  if(o->utf8)n+=o->builder_capacity?o->builder_capacity:(size_t)o->utf8_len+1;
  if(o->string_units)n+=((size_t)o->string_length+1)*sizeof(uint16_t);
- if(o->kind==DVM_OBJ_ARRAY&&o->data)n+=(size_t)o->length*dvm__elem_width(o->elem_kind);
+ if(o->kind==DVM_OBJ_ARRAY&&o->data&&o->data!=&o->inline_data)n+=(size_t)o->length*dvm__elem_width(o->elem_kind);
  return n;
 }
 static size_t gc_young_used(struct dvm *vm){size_t bytes=0;for(dvm_ref r=1;r<=vm->heap_size;r++){struct dvm_object *o=heap_slot(vm,r);if(o->live&&!(o->gc_flags&DVM_GC_OLD))bytes+=gc_young_object_bytes(o);}return bytes;}
@@ -316,11 +348,13 @@ static size_t gc_young_used(struct dvm *vm){size_t bytes=0;for(dvm_ref r=1;r<=vm
 extern bool sdk_input_gc_touch_snapshot(uint64_t *,uint64_t *) __attribute__((weak));
 bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
  if(!vm||!dvm_gil_held(vm)||gc_fast_running||vm->gc_initializing||vm->gc_destroying)return false;
+ if(!gc_window_current())return false;
  if(vm->gc&&vm->gc->visiting)return false;
  if(!dvm_gc_contract_healthy())return false;
  dvm_gc_metrics_attempt(reason);
  gc_fast_configuration(vm,true);if(!gc_fast_enabled)return false;
  if(!perf_gc_allowed(reason&&!strcmp(reason,"manual_debug")))return false;
+ if(!gc_cycle_begin())return false;
  struct gil_site_scope gs __attribute__((cleanup(gil_site_leave)))=gil_site_enter("GC");
  gc_fast_running=true;gc_fast_owner=pthread_self();gc_fast_handoffs=0;
  perf_play_gc(1);
@@ -334,7 +368,7 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
  struct vm_arena_region_snapshot rb,ra;vm_arena_region_snapshot(&rb);
  struct vm_external_snapshot eb,ea;vm_external_snapshot(&eb);
  struct gc_fast_mark s={.vm=vm,.capacity=vm->heap_size,.snapshot_identity=vm->next_object_identity,.slice_begin=enter_end,.slice_capacity=4096,.young_only=gc_young_only};
- size_t young_before=gc_young_used(vm),old_scanned=0,promoted=0,young_marked=0,young_reclaimed_bytes=0;
+ size_t young_before=0,young_after=0,old_scanned=0,promoted=0,young_marked=0,young_reclaimed_bytes=0;
  s.class_capacity=1024; /* bounded inventory only; overflow is explicit, never a tracing exemption */
  uint64_t scratch_begin=gc_fast_ns();
  size_t old_pool=gc_fast_pool.work_n+gc_fast_pool.weak_n+gc_fast_pool.ranges_n+gc_fast_pool.classes_n+gc_fast_pool.slices_n;
@@ -357,14 +391,24 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
  /* The classification pins are local to the collector. Auto-borrowing
   * them into the caller's scope would make every object a strong root.
   * Root providers below enter their own independent visit. */
- if(complete&&vm->gc){vm->gc->visiting=true;vm->gc->visit_failed=false;}
+ struct dvm_gc_state *classifier=complete?vm->gc:NULL;
+ if(classifier){classifier->visiting=true;classifier->visit_failed=false;}
  for(dvm_ref r=1;complete&&r<=s.capacity;r++){
-  struct dvm_object *o=heap_slot(vm,r);s.last_ref=r;s.last_class=o->live&&o->cls?o->cls->name:"none";if(o->live){o->gc_flags&=~DVM_GC_MARKED;gc_fast_classify(&s,o);}
+  if(gc_mark_cancelled(r)){complete=false;abort_reason="app_resumed";break;}
+  struct dvm_object *o=heap_slot(vm,r);
+  if(!o->live)continue;
+  s.last_ref=r;s.last_class=o->cls?o->cls->name:"none";
+  o->gc_flags&=~DVM_GC_MARKED;
+#ifdef BANDORI_DIAGNOSTICS
+  if(!(o->gc_flags&DVM_GC_OLD))young_before+=gc_young_object_bytes(o);
+#endif
+  gc_fast_classify(&s,o);
+  if(s.failed){complete=false;abort_reason=s.failure;break;}
   gc_fast_slice_end(&s,"classify",false);
  }
- if(complete&&vm->gc){
-  vm->gc->visiting=false;
-  if(vm->gc->visit_failed){complete=false;abort_reason="classification_visit_failed";}
+ if(classifier){
+  classifier->visiting=false;
+  if(classifier->visit_failed){complete=false;abort_reason="classification_visit_failed";}
  }
  gc_fast_slice_end(&s,"classify",true);
  if(complete&&(!dvm_gc_visit_roots(vm,DVM_GC_ROOT_STRONG,gc_fast_mark_slot,&s)||s.failed)){complete=false;abort_reason="root_enumeration_incomplete";}
@@ -372,13 +416,14 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
  if(complete&&(!dvm_gc_visit_roots(vm,DVM_GC_ROOT_WEAK,gc_fast_keep_weak,&s)||s.failed)){complete=false;abort_reason="weak_root_enumeration_incomplete";}
  gc_fast_slice_end(&s,"weak_roots",true);
  if(complete){
-  if(!gc_fast_native_stack(&s)){complete=false;abort_reason="native_stack_unavailable";}
+  if(!gc_fast_native_stack(&s)){complete=false;abort_reason=gc_window_current()?"native_stack_unavailable":"app_resumed";}
  }
  gc_fast_slice_end(&s,"native_stack",true);
  /* Collector inspection must not create thousands of artificial raw borrows
   * in its enclosing JNI scope. Root enumeration manages this flag itself. */
  bool visiting=vm->gc?vm->gc->visiting:false;if(vm->gc)vm->gc->visiting=true;
  for(dvm_ref r=1;complete&&r<=s.capacity;r++){
+  if(gc_mark_cancelled(r)){complete=false;abort_reason="app_resumed";break;}
   struct dvm_object *o=heap_slot(vm,r);s.last_ref=r;s.last_class=o->live&&o->cls?o->cls->name:"none";if(!o->live)continue;
   bool weak_finalizer=o->gc_weak_head!=0||s.weak_targets[r];
   bool retain=o->pins||o->gc_strong_handles||o->gc_body_borrows||o->gc_payload_borrows||o->host_handle||o->monitor_depth;
@@ -390,17 +435,23 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
  gc_fast_slice_end(&s,"retention_roots",true);
  uint64_t old_begin=gc_fast_ns();
  for(dvm_ref r=1;complete&&s.young_only&&r<=s.capacity;r++){
+  if(gc_mark_cancelled(r)){complete=false;abort_reason="app_resumed";break;}
   struct dvm_object *o=heap_slot(vm,r);if(!o->live||!(o->gc_flags&DVM_GC_OLD))continue;
   gc_fast_trace_one(&s,r);old_scanned++;if(s.failed){complete=false;abort_reason=s.failure?s.failure:"invalid_old_edge";}
  }
  uint64_t old_end=gc_fast_ns();gc_fast_slice_end(&s,"old_roots_one_layer",true);
  for(size_t i=0;complete&&i<s.count;i++){
+  if(gc_mark_cancelled(i)){complete=false;abort_reason="app_resumed";break;}
   gc_fast_trace_one(&s,s.work[i]);
   if(s.failed){complete=false;abort_reason=s.failure?s.failure:"invalid_edge";}
   gc_fast_slice_end(&s,"mark_traversal",false);
  }
  gc_layout_stw_epoch=0;
  if(vm->gc)vm->gc->visiting=visiting;
+ if(complete&&(s.failed||(vm->gc&&vm->gc->visit_failed)||!dvm_gc_contract_healthy())){
+  complete=false;abort_reason=s.failure?s.failure:"mark_visit_failed";
+ }
+ if(complete&&!gc_window_current()){complete=false;abort_reason="app_resumed";}
  gc_fast_slice_end(&s,"mark_traversal",true);uint64_t mark_end=gc_fast_ns();
  /* True full STW: no GIL handoff anywhere before this sweep completes. C=0
   * permits a precise sweep; unresolved C still needs transitive quarantine.
@@ -412,20 +463,29 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
   if(s.retain_all){o->gc_flags|=DVM_GC_MARKED;s.quarantine++;}
   if(o->gc_flags&DVM_GC_MARKED){marked++;if(!(o->gc_flags&DVM_GC_OLD))young_marked++;}
   else {
+#ifdef BANDORI_DIAGNOSTICS
    const char *cls=o->cls?o->cls->name:"none";bool cursor=cls&&!strcmp(cls,"android/database/Cursor");
    size_t young_bytes=(o->gc_flags&DVM_GC_OLD)?0:gc_young_object_bytes(o);
    uint64_t destroy_begin=gc_fast_ns();heap_free(vm,r);uint64_t destroy_end=gc_fast_ns();
    if(cursor||destroy_end-destroy_begin>=1000000u)gc_destroy_record((struct gc_destroy_sample){.start=destroy_begin,.end=destroy_end,.kind="object_free",.cls=cls,.ref=r});
-   if(!o->live){reclaimed++;young_reclaimed_bytes+=young_bytes;}
+   if(!o->live)young_reclaimed_bytes+=young_bytes;
+#else
+   heap_free(vm,r);
+#endif
+   if(!o->live)reclaimed++;
   }
-  if(o->live){objects++;bad_self+=atomic_load_explicit(&o->gc_self,memory_order_acquire)!=o;}
+  if(o->live){
+   if(s.young_only&&!s.retain_all&&gc_young_promote(o))promoted++;
+#ifdef BANDORI_DIAGNOSTICS
+   if(!(o->gc_flags&DVM_GC_OLD))young_after+=gc_young_object_bytes(o);
+#endif
+   objects++;bad_self+=atomic_load_explicit(&o->gc_self,memory_order_acquire)!=o;
+  }
   gc_fast_slice_end(&s,"sweep",false);
   if(++sweep_batch==256){gc_fast_slice_end(&s,"sweep_256_objects",true);sweep_batch=0;}
  }
  uint64_t sweep_end=gc_fast_ns();gc_fast_slice_end(&s,"sweep",true);
- if(complete&&s.young_only&&!s.retain_all)for(dvm_ref r=1;r<=s.capacity;r++)if(gc_young_promote(heap_slot(vm,r)))promoted++;
- uint64_t promotion_end=gc_fast_ns();gc_fast_slice_end(&s,"promotion",true);
- size_t young_after=gc_young_used(vm);
+ uint64_t promotion_end=sweep_end; /* Promotion is part of the sweep. */
  size_t after=vm_arena_used();vm_external_snapshot(&ea);vm_arena_region_snapshot(&ra);
  uint64_t touch_queued_after=0,touch_dropped_after=0;touch_valid=touch_valid&&sdk_input_gc_touch_snapshot(&touch_queued_after,&touch_dropped_after);
  gc_fast_last_unknown=s.unknown;gc_fast_last_quarantine=s.quarantine;gc_fast_last_handoffs=gc_fast_handoffs;
@@ -439,6 +499,8 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
  unsigned depth=dvm_gil_unlock_all(vm);uint64_t world_end=gc_fast_ns();
  double hold_ms=(double)(world_end-wall_begin)/1e6;
  dvm_gc_metrics_finish(reason,complete,reclaimed,live_reclaimed,ra.live_bytes,world_end-wall_begin);
+ unlink(GC_FAST_DIR "gc-collection-dirty");
+#ifdef BANDORI_DIAGNOSTICS
  double enter_ms=(double)(enter_end-wall_begin)/1e6,scratch_ms=(double)(scratch_end-scratch_begin)/1e6;
  double mark_ms=(double)(mark_end-scratch_end+scratch_begin-enter_end)/1e6,sweep_ms=(double)(sweep_end-mark_end)/1e6,exit_ms=(double)(world_end-sweep_end)/1e6;
  /* All CSV/inventory IO is outside the measured STW, not a hidden debug scan. */
@@ -450,12 +512,10 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
  gc_destroy_flush();gc_stw_write(&receipt,begin);if(s.classes&&complete)gc_fast_inventory_write(&s,begin);
  static pid_t csv_pid;bool first=csv_pid!=getpid();csv_pid=getpid();
  FILE *f;
-#ifdef BANDORI_DIAGNOSTICS
  f=fopen(GC_FAST_DIR "gc-collect-slices.csv",first?"w":"a");if(f){
   if(first)fputs("pid,mono_ms,phase,work_ms,independent_pause,last_ref,last_class\n",f);
   for(size_t i=0;i<s.nslices;i++)fprintf(f,"%d,%llu,%s,%.6f,0,%u,%s\n",getpid(),(unsigned long long)begin,s.slices[i].phase,(double)s.slices[i].ns/1e6,s.slices[i].last_ref,s.slices[i].last_class?s.slices[i].last_class:"none");fclose(f);
  }
-#endif
  f=fopen(GC_FAST_DIR "gc-collect-stw.csv",first?"w":"a");if(f){
   if(first)fputs("pid,mono_ms,marked_objects,pause_ms,STW_enter_ms,scratch_ms,mark_ms,sweep_ms,STW_exit_ms,total_threads,arrived_threads,touch_valid,queued_before,queued_after,dropped_before,dropped_after,scratch_reserved_bytes,scratch_grew,bad_self,denied_before,denied_after\n",f);
   fprintf(f,"%d,%llu,%zu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%u,%d,%llu,%llu,%llu,%llu,%zu,%d,%zu,%zu,%zu\n",getpid(),(unsigned long long)begin,marked,hold_ms,enter_ms,scratch_ms,mark_ms,sweep_ms,exit_ms,receipt.total,receipt.arrived,touch_valid,(unsigned long long)touch_queued_before,(unsigned long long)touch_queued_after,(unsigned long long)touch_dropped_before,(unsigned long long)touch_dropped_after,scratch_bytes,scratch_bytes!=old_pool,bad_self,rb.denied,ra.denied);fclose(f);
@@ -464,6 +524,7 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
   if(first)fputs("pid,mono_ms,reason,collection_enabled,moving_enabled,completed,marked_objects,reclaimed_objects,reclaimed_live_bytes,physical_reclaimed_bytes,committed_before,committed_after,live_before,live_after,external_before,external_after,retained_weak_finalizer,abort_reason,abort_class,pause_ms,scratch_bytes,retained_unknown_payloads,quarantine_objects,retain_reason,mutator_handoffs,traced_objects,objects_after,bad_self,inventory_overflow\n",f);
   fprintf(f,"%d,%llu,%s,1,0,%d,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%s,%s,%.6f,%zu,%zu,%zu,%s,%llu,%zu,%zu,%zu,%zu\n",getpid(),(unsigned long long)begin,reason,complete,marked,reclaimed,live_reclaimed,ordinary_physical+external_physical,before,after,rb.live_bytes,ra.live_bytes,eb.bytes,ea.bytes,retained_weak_finalizer,abort_reason,abort_class,hold_ms,scratch_bytes,s.unknown,s.quarantine,s.retain_reason?s.retain_reason:"none",(unsigned long long)gc_fast_last_handoffs,s.count,objects,bad_self,s.inventory_overflow);fclose(f);
  }
+#endif
  if(!complete)fprintf(stderr,"GC_FAST_ABORT reason=%s class=%s marked=%zu reclaimed=%zu moving_enabled=0\n",abort_reason,abort_class,marked,reclaimed);
  dvm_gil_relock(vm,depth);gc_fast_last=dvm__now_ms();gc_fast_running=false;perf_play_gc(0);return complete;
 }
@@ -471,6 +532,7 @@ extern int sqlite_gc_deferred_step(uint64_t,uint64_t *) __attribute__((weak));
 static void gc_fast_deferred_poll(struct dvm *vm){
  if(!perf_gc_allowed(0))return; /* native cursor GC cleanup is also kept out of frames */
  uint64_t m[7];if(!sqlite_gc_deferred_step||!sqlite_gc_deferred_step(500000u,m))return;
+#ifdef BANDORI_DIAGNOSTICS
  /* Cleanup itself held the GIL. Report the full cleanup-step body as well
   * as batches. GIL release/reacquire overhead is not in cleanup_ms; diagnostic
   * IO runs after release. This is not a whole end-to-end pause metric. */
@@ -479,7 +541,12 @@ static void gc_fast_deferred_poll(struct dvm *vm){
  if(f){if(first)fputs("pid,mono_ms,processed_cells,finished_cursors,pending_cursors,pending_cells,cleanup_ms,max_batch_ms,budget_ms\n",f);
  fprintf(f,"%d,%llu,%llu,%llu,%llu,%llu,%.6f,%.6f,%.6f\n",getpid(),(unsigned long long)dvm__now_ms(),(unsigned long long)m[0],(unsigned long long)m[1],(unsigned long long)m[2],(unsigned long long)m[3],(double)m[4]/1e6,(double)m[5]/1e6,(double)m[6]/1e6);fclose(f);}
  dvm_gil_relock(vm,depth);
+#endif
 }
+#ifdef LUNARIA_TASK7_LOGIN_PANEL
+#include "gc_background.inc"
+#else
+/* Finite VM probes have no persistent app lifecycle owner. */
 static uint64_t gc_fast_debug_last;
 static bool gc_frame_retry;
 static void gc_fast_debug_poll(struct dvm *vm){
@@ -533,6 +600,7 @@ static void gc_fast_allocation_poll(struct dvm *vm,bool large){
  if(young_pressure||s.used>s.ordinary_limit*7u/10u)
   (void)dvm_gc_fast_collect(vm,young_pressure?"young_24MiB":"ordinary_70pct");
 }
+#endif
 void dvm_gc_fast_shutdown(struct dvm *vm){
  /* VM teardown is quiescent, before arena destruction: queued native nodes
   * must not survive backing release or the next VM could see dangling nodes. */

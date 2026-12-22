@@ -5565,7 +5565,9 @@ bool jni_bridge_call_native(void *user, struct dvm *vm,
 #endif
     jni_bridge_gil_restore(b, depth);
     if(!strcmp(class_name,"com/unity3d/player/UnityPlayer")&&!strcmp(method,"nativeInjectEvent")&&nargs>0&&args){extern void sdk_input_native_touch_done(struct dvm *,dvm_ref,int) __attribute__((weak));if(sdk_input_native_touch_done)sdk_input_native_touch_done(b->vm,args[0].l,(int)raw);}
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
     if(perf_render){extern void dvm_gc_frame_boundary(struct dvm *);dvm_gc_frame_boundary(b->vm);}
+#endif
 #ifdef LUNARIA_TASK8A
     unity_player_probe_native_phase(class_name,method,3);
 #endif

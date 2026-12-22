@@ -1,6 +1,7 @@
 #include "priority_queue.h"
 #include "java_basics.h"
 #include "dvm/dex.h"
+#include "gc_runtime.h"
 #include <limits.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -38,6 +39,7 @@ typedef struct pq_itr {
 
 static void pq_release(void *data);
 static void pq_itr_release(void *data);
+static void pq_test_item_destroy(void *data);
 static bool priority_queue_call_inner(struct dvm *vm, const char *cls,
                                       const char *method, const char *sig,
                                       dvm_ref self,
@@ -48,16 +50,21 @@ static bool priority_queue_call_inner(struct dvm *vm, const char *cls,
 /* payload ownership                                                   */
 /* ------------------------------------------------------------------ */
 
+static void pq_release_items(pq *q)
+{
+    for (uint32_t i = 0; i < q->size; ++i)
+        (void)dvm_gc_release_owned_pin(q->vm, q->items[i]);
+}
+
 static void pq_release(void *data)
 {
     pq *q = (pq *)data;
     if (!q) return;
-    if (q->items) {
-        for (uint32_t i = 0; i < q->size; ++i)
-            if (q->items[i]) dvm_unpin(q->vm, q->items[i]);
-        free(q->items);
+    if (!q->vm->gc_destroying) {
+        pq_release_items(q);
+        if (q->comparator) (void)dvm_gc_release_owned_pin(q->vm, q->comparator);
     }
-    if (q->comparator) dvm_unpin(q->vm, q->comparator);
+    free(q->items);
     q->magic = 0;
     free(q);
 }
@@ -66,9 +73,37 @@ static void pq_itr_release(void *data)
 {
     pq_itr *it = (pq_itr *)data;
     if (!it) return;
-    if (it->owner) dvm_unpin(it->vm, it->owner);
+    if (it->owner && !it->vm->gc_destroying)
+        (void)dvm_gc_release_owned_pin(it->vm, it->owner);
     it->magic = 0;
     free(it);
+}
+
+int priority_queue_gc_payload(struct dvm *vm, struct dvm_object *o,
+                              dvm_gc_visit_fn visit, void *user)
+{
+    if (o->data_destroy == pq_release) {
+        pq *q = o->data;
+        if (q->magic != PQ_MAGIC || q->vm != vm || q->size > q->cap || !q->items)
+            return DVM_GC_PAYLOAD_INVALID;
+        if (visit) {
+            if (q->comparator) visit(&q->comparator, user);
+            for (uint32_t i = 0; i < q->size; ++i) visit(&q->items[i], user);
+        }
+        return DVM_GC_PAYLOAD_REFS;
+    }
+    if (o->data_destroy == pq_itr_release) {
+        pq_itr *it = o->data;
+        if (it->magic != PQ_ITR_MAGIC || it->vm != vm) return DVM_GC_PAYLOAD_INVALID;
+        if (visit) {
+            visit(&it->owner, user);
+            /* The queue may have been cleared since next(). */
+            if (it->last) visit(&it->last, user);
+        }
+        return DVM_GC_PAYLOAD_REFS;
+    }
+    return o->data_destroy == pq_test_item_destroy
+               ? DVM_GC_PAYLOAD_ATOMIC : DVM_GC_PAYLOAD_UNKNOWN;
 }
 
 static pq *pq_payload(struct dvm *vm, struct dvm_object *o)
@@ -425,9 +460,9 @@ static bool pq_offer_value(struct dvm *vm, pq *q, dvm_ref x)
     uint32_t expected = q->mod;
     uint32_t path[PQ_MAX_DEPTH];
     uint32_t npath = 0;
-    dvm_pin(vm, x);
+    if (!dvm_gc_pin_checked(vm, x)) return false;
     if (!pq_plan_up(vm, q, q->size, x, path, &npath, expected)) {
-        dvm_unpin(vm, x);
+        (void)dvm_gc_release_owned_pin(vm, x);
         return false;
     }
     pq_commit_up_at(q, q->size, x, path, npath);
@@ -533,8 +568,11 @@ static pq *pq_alloc(struct dvm *vm, struct dvm_object *o, uint32_t cap, dvm_ref 
     q->magic = PQ_MAGIC;
     q->vm = vm;
     q->cap = cap;
+    if (comparator && !dvm_gc_pin_checked(vm, comparator)) {
+        pq_release(q);
+        return NULL;
+    }
     q->comparator = comparator;
-    if (comparator) dvm_pin(vm, comparator);
     o->data = q;
     o->data_destroy = pq_release;
     return q;
@@ -569,8 +607,8 @@ static bool pq_append_raw(struct dvm *vm, pq *q, dvm_ref x)
         return false;
     }
     if (!pq_reserve(vm, q, q->size + 1)) return false;
+    if (!dvm_gc_pin_checked(vm, x)) return false;
     q->items[q->size++] = x;
-    dvm_pin(vm, x);
     return true;
 }
 
@@ -664,9 +702,11 @@ static bool pq_construct(struct dvm *vm, struct dvm_object *o,
             pq *q = pq_alloc(vm, o, cap, comparator);
             if (!q) return true;
             if (source->size) {
-                memcpy(q->items, source->items, (size_t)source->size * sizeof *q->items);
-                q->size = source->size;
-                for (uint32_t i = 0; i < q->size; ++i) dvm_pin(vm, q->items[i]);
+                for (uint32_t i = 0; i < source->size; ++i) {
+                    dvm_ref item = source->items[i];
+                    if (!dvm_gc_pin_checked(vm, item)) return true;
+                    q->items[q->size++] = item;
+                }
             }
             return true;
         }
@@ -835,7 +875,7 @@ static bool pq_handle_queue(struct dvm *vm, dvm_ref owner, pq *q, const char *me
         return true;
     }
     if (!strcmp(method, "clear") && !strcmp(sig, "()V")) {
-        for (uint32_t i = 0; i < q->size; ++i) dvm_unpin(vm, q->items[i]);
+        pq_release_items(q);
         if (q->items) memset(q->items, 0, (size_t)q->size * sizeof *q->items);
         q->size = 0;
         q->mod++;
@@ -870,7 +910,11 @@ static bool pq_handle_queue(struct dvm *vm, dvm_ref owner, pq *q, const char *me
         it->index = 0;
         it->last = 0;
         it->expected_mod = q->mod;
-        dvm_pin(vm, owner);
+        if (!dvm_gc_pin_checked(vm, owner)) {
+            free(it);
+            dvm__discard_temporary(vm, ref);
+            return true;
+        }
         object->data = it;
         object->data_destroy = pq_itr_release;
         out->l = ref;

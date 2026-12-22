@@ -464,6 +464,7 @@ static bool color_name(const char *s,uint32_t *out){
  * 数据根就是 el2/base/haps/entry/files（由宿主真实创建），这里把它当 Android
  * 的外部/内部数据根使用，不编造路径。 */
 #define GUEST_PUBLIC_DATA_ROOT "/data/storage/el2/base/haps/entry/files"
+static void guest_file_path_free(void *path){free(path);}
 static dvm_ref guest_file_object(struct dvm *v,const char *path){
  struct dvm_class *fc=dvm_find_class_or_external(v,"java/io/File");
  dvm_ref r=fc?dvm_new_object(v,fc):0;
@@ -471,7 +472,7 @@ static dvm_ref guest_file_object(struct dvm *v,const char *path){
  if(!o)return 0;
  char *copy=strdup(path);
  if(!copy)return 0;
- o->data=copy;o->data_destroy=free;
+ o->data=copy;o->data_destroy=guest_file_path_free;
  return r;
 }
 /* ---- AlertDialog / Dialog 最小真实语义 ----
@@ -1242,7 +1243,7 @@ int android_basics_gc_payload(struct dvm *v,struct dvm_object *o,dvm_gc_visit_fn
  if(!gc_operation_pin_begin(v,&gc5_pin,o))return DVM_GC_PAYLOAD_INVALID;
  o=dvm__obj(v,gc5_pin.ref);
 
- if(o->data_destroy==math_interpolator_free)return DVM_GC_PAYLOAD_ATOMIC;
+ if(o->data_destroy==math_interpolator_free||o->data_destroy==guest_file_path_free)return DVM_GC_PAYLOAD_ATOMIC;
  if(o->data_destroy!=android_handler_free&&o->data_destroy!=android_wrapper_free&&o->data_destroy!=dialog_state_free&&o->data_destroy!=builder_state_free&&o->data_destroy!=shadow_settings_free&&o->data_destroy!=task5_component_free)return DVM_GC_PAYLOAD_UNKNOWN;
  if(visit){dvm_ref owner=dvm_gc_ref_of(v,o);if(!owner||!android_basics_gc_visit_owner(v,owner,visit,u))return DVM_GC_PAYLOAD_INVALID;}
  return DVM_GC_PAYLOAD_REFS;

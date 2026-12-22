@@ -8,6 +8,7 @@
  */
 #include "toast_runtime.h"
 #include "dvm/dvm_internal.h"
+#include "gc_runtime.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,19 @@ typedef struct {
 } toast_data;
 
 static void toast_free(void *p) { free(p); }
+
+int toast_gc_payload(struct dvm *v, struct dvm_object *o, dvm_gc_visit_fn visit, void *user) {
+    (void)v;
+    if (o->data_destroy != toast_free) return DVM_GC_PAYLOAD_UNKNOWN;
+    toast_data *data = o->data;
+    if (!data || !data->context) return DVM_GC_PAYLOAD_INVALID;
+    if (visit) {
+        visit(&data->context, user);
+        visit(&data->text, user);
+        visit(&data->view, user);
+    }
+    return DVM_GC_PAYLOAD_REFS;
+}
 
 static toast_data *toast_of(struct dvm *v, dvm_ref self) {
     struct dvm_object *o = dvm__obj(v, self);

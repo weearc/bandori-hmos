@@ -162,8 +162,13 @@ static bool me_call(struct dvm*v,const char*m,const char*sig,dvm_ref self,const 
   out->l=sdk_motion_event_create(v,a[2].i,0,a[3].f,a[4].f,0,a[0].j,a[1].j);
   return out->l!=0||dvm_exception(v);
  }
- struct dvm_object*o=dvm__obj(v,self);motion_event*e=me_data(o);
- if(!e)return false;
+ struct dvm_object *o=dvm__obj(v,self);
+ if(!o||o->data_destroy!=me_destroy)return false;
+ motion_event *e=o->data;
+ if(!e){
+  if(strcmp(m,"recycle"))dvm__throw(v,"java/lang/IllegalStateException","MotionEvent recycled");
+  return true;
+ }
 #ifdef BANDORI_DIAGNOSTICS
  {
   static int logged;
@@ -215,7 +220,15 @@ static bool me_call(struct dvm*v,const char*m,const char*sig,dvm_ref self,const 
  if(!strcmp(m,"getDeviceId")&&!strcmp(sig,"()I")&&n==0){out->i=e->device_id;return true;}
  if(!strcmp(m,"getMetaState")&&!strcmp(sig,"()I")&&n==0){out->i=0;return true;}
  if(!strcmp(m,"getFlags")&&!strcmp(sig,"()I")&&n==0){out->i=e->flags;return true;}
- if(!strcmp(m,"recycle")&&!strcmp(sig,"()V")&&n==0){return true;}
+ if(!strcmp(m,"recycle")&&!strcmp(sig,"()V")&&n==0){
+  /* Only an explicit recycle ends this snapshot's lifetime. Another native
+   * scope may still hold its address; let the wrapper own it until GC then. */
+  o->data=NULL;
+  if(!o->gc_payload_borrows||(o->gc_payload_borrows==1&&dvm_gc_payload_scope_active(v)))
+   me_destroy(e);
+  else o->data_owner=e;
+  return true;
+ }
  return false;
 }
 bool view_state_runtime_vm_start(struct dvm *v)

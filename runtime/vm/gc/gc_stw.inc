@@ -75,6 +75,7 @@ static bool gc_stw_begin(struct dvm *vm,struct gc_stw_receipt *out){
  pthread_mutex_lock(&gc_stw_lock);gc_stw_requested=true;gc_stw_owner=pthread_self();out->epoch=++gc_stw_epoch;
  uint64_t deadline=gc_fast_ns()+100000000u;
  for(;;){
+  if(!gc_window_current()){out->failure="app_resumed";break;}
   out->total=out->arrived=0;
   for(struct gc_stw_thread *r=gc_stw_threads;r;r=r->next){if(r->vm!=vm||r->serial!=vm->serial)continue;
    if(out->total==GC_STW_MAX_THREADS){out->failure="thread_registry_capacity";break;}

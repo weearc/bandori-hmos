@@ -1837,7 +1837,7 @@ static bool string_runtime_call_operation(struct dvm* v,const char* c,const char
  if(IS("toCharArray","()[C")&&n==0){
   const dvm_ref gc_ref_source_147=(self); if(!gc_operation_admit(v,gc_ref_source_147))return true;if(!text(v,gc_ref_source_147))return false;
   if(!index_text(v,text(v,gc_ref_source_147)))return true;
-  out->l=dvm_new_array(v,'C',NULL,text(v,gc_ref_source_147)->string_length);
+  out->l=dvm_new_array(v,'C',"C",text(v,gc_ref_source_147)->string_length);
   if(out->l&&text(v,gc_ref_source_147)->string_length)memcpy(({const dvm_ref gc_payload_ref_123=(out->l);if(!gc_operation_admit(v,gc_payload_ref_123))return true;dvm_array_data(v,gc_payload_ref_123);}),text(v,gc_ref_source_147)->string_units,text(v,gc_ref_source_147)->string_length*sizeof(uint16_t));
   return true;
  }

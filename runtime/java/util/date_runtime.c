@@ -1,6 +1,7 @@
 #include "date_runtime.h"
 #include "simple_date_format.h"
 #include "java_basics.h"
+#include "gc_runtime.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,16 @@ static void date_value_destroy(void *p)
       d->magic = 0;
       free(d);
    }
+}
+
+int date_gc_payload(struct dvm *v, struct dvm_object *o,
+                    dvm_gc_visit_fn visit, void *user)
+{
+   (void)v;
+   (void)visit;
+   (void)user;
+   return o->data_destroy == date_value_destroy
+             ? DVM_GC_PAYLOAD_ATOMIC : DVM_GC_PAYLOAD_UNKNOWN;
 }
 
 static struct date_value *date_value_of(struct dvm *v, dvm_ref ref)

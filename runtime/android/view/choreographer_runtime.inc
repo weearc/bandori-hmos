@@ -105,7 +105,9 @@ static bool choreo_run(struct dvm *v,dvm_ref self,const union dvm_value *a,int n
    perf_result_event(6,(uint64_t)r->timestamp,(uintptr_t)c);
    ok=call_method(v,r->callback,"doFrame","(J)V",&stamp,1);c->in_frame=false;perf_window_leave();
    perf_result_event(7,(uint64_t)r->timestamp,ok&&!dvm_exception(v));
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
    extern void dvm_gc_frame_boundary(struct dvm *);dvm_gc_frame_boundary(v);
+#endif
   }
  }
  pthread_mutex_lock(&queue_lock);

@@ -901,10 +901,20 @@ static bool dvm_proxy_try_invoke_operation(struct dvm *vm,dvm_ref self,struct dv
  }
  /* No periodic proxy-cache filesystem diagnostics in the invocation path. */
  if(!reflected_method.l||dvm_exception(vm))return true;
- dvm_pin(vm,reflected_method.l);
+ if(!dvm_gc_pin_checked(vm,reflected_method.l))return false;
  dvm_ref values=nargs?dvm_new_array(vm,'L',"Ljava/lang/Object;",(uint32_t)nargs):0;
- if(nargs&&!values){dvm_unpin(vm,reflected_method.l);return fail(vm,"java/lang/OutOfMemoryError","proxy arguments");}
- if(values)dvm_pin(vm,values);
+ dvm_ref *elements=NULL;
+ if(nargs){
+  /* The operation borrows the fresh array throughout boxing. Acquire its
+   * pin only after admission, then unwind both pins after the handler. */
+  struct dvm_object *array=values?gc_operation_object(vm,values):NULL;
+  if(!array||!dvm_gc_pin_checked(vm,values)){
+   dvm_gc_release_owned_pin(vm,reflected_method.l);
+   if(!values)return fail(vm,"java/lang/OutOfMemoryError","proxy arguments");
+   return false;
+  }
+  elements=array->data;
+ }
  const char *parameter=sig+1;
  for(int i=0;i<nargs;i++){
   const char *end=field_desc_end(parameter);
@@ -914,7 +924,7 @@ static bool dvm_proxy_try_invoke_operation(struct dvm *vm,dvm_ref self,struct dv
   if(kind=='L')boxed.l=args[i].l;
   else box_kind(vm,kind,args[i],&boxed);
   if(dvm_exception(vm))break;
-  ((dvm_ref*)({const dvm_ref gc_payload_ref_8=(values);if(!gc_operation_admit(vm,gc_payload_ref_8))return 0;dvm_array_data(vm,gc_payload_ref_8);}))[i]=boxed.l;
+  elements[i]=boxed.l;
   parameter=end;
  }
  union dvm_value result={0};
@@ -923,14 +933,13 @@ static bool dvm_proxy_try_invoke_operation(struct dvm *vm,dvm_ref self,struct dv
  if(perf_leak_proxy_reclaim()&&!dvm_exception(vm)&&nargs==1&&!strcmp(name,"doFrame")&&!strcmp(sig,"(J)V")&&
     method->cls&&method->cls->name&&!strcmp(method->cls->name,"android/view/Choreographer$FrameCallback")&&
     dvm__obj(vm,gc_ref_handler_object_21)->cls->name&&!strcmp(dvm__obj(vm,gc_ref_handler_object_21)->cls->name,"bitter/jnibridge/a")){
-  dvm_ref box=((dvm_ref*)({const dvm_ref gc_payload_ref_9=(values);if(!gc_operation_admit(vm,gc_payload_ref_9))return 0;dvm_array_data(vm,gc_payload_ref_9);}))[0];
-  leak_scope_begin(&ownership,vm,values,box,args[0].j);
+  leak_scope_begin(&ownership,vm,values,elements[0],args[0].j);
  }
  if(!dvm_exception(vm)&&!dvm_call(vm,invoke,handler,invoke_args,3,&result)&&!dvm_exception(vm))
   fail(vm,"java/lang/InternalError","proxy handler failed");
  leak_scope_end(&ownership,!dvm_exception(vm),result.l);
- if(values)dvm_unpin(vm,values);
- dvm_unpin(vm,reflected_method.l);
+ if(values)dvm_gc_release_owned_pin(vm,values);
+ dvm_gc_release_owned_pin(vm,reflected_method.l);
  if(dvm_exception(vm))return true;
  if(method->ret_kind=='V')return true;
  if(method->ret_kind=='L'){

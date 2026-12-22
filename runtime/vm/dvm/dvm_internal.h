@@ -130,11 +130,14 @@ enum dvm_obj_kind {
    DVM_OBJ_EXTERNAL,   /* wraps a host jobject */
 };
 
+struct boxed_long { int64_t value; };
+
 struct dvm_object {
    struct dvm_class *cls;
    enum dvm_obj_kind kind;
    uint32_t pins;
    uint32_t host_handle;   /* jobject, for DVM_OBJ_EXTERNAL and lazily bound */
+   uint32_t next_free;     /* free-list link for dead slots */
 
    /* strings */
    char *utf8;
@@ -143,6 +146,7 @@ struct dvm_object {
    uint16_t *string_units; /* lazy immutable String index; NULL for ASCII */
    uint32_t string_length;
    bool string_index_ready;
+   bool live;
 
    /* arrays */
    uint32_t length;
@@ -176,9 +180,13 @@ struct dvm_object {
    uint32_t monitor_depth;
    uint64_t monitor_seq;
 
-   /* Free-list link; also marks a dead slot when `cls` is NULL. */
-   uint32_t next_free;
-   bool live;
+   /* next_free and live occupy existing alignment gaps. Each nonmoving
+    * object can point data here without sharing storage or identity.
+    * Any future moving collector must rebase that pointer on relocation. */
+   union {
+      dvm_ref element;
+      struct boxed_long boxed;
+   } inline_data;
 };
 
 /* Objects per heap block.  Big enough that growth is rare, small enough that

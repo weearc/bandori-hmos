@@ -1,5 +1,6 @@
 #include "jce_runtime.h"
 #include "dvm/dvm_internal.h"
+#include "gc_runtime.h"
 
 #include <limits.h>
 #include <stdint.h>
@@ -734,6 +735,19 @@ static void signature_drop(void *p){
     struct signature_object *r=p;if(!r)return;
     mbedtls_pk_free(&r->key);mbedtls_sha1_free(&r->hash);free(r);
 }
+
+/* These payloads own native storage only, without guest references. */
+int jce_gc_payload(struct dvm *vm, struct dvm_object *o, dvm_gc_visit_fn visit, void *user)
+{
+    (void)vm;
+    (void)visit;
+    (void)user;
+    if (o->data_destroy == cipher_payload_drop || o->data_destroy == secret_key_payload_drop ||
+        o->data_destroy == iv_payload_drop || o->data_destroy == rsa_drop ||
+        o->data_destroy == signature_drop) return DVM_GC_PAYLOAD_ATOMIC;
+    return DVM_GC_PAYLOAD_UNKNOWN;
+}
+
 static bool signature_call(struct dvm *v,const char *m,const char *s,dvm_ref self,const union dvm_value *a,int n,union dvm_value *out){
     if(is_call(m,s,"getInstance","(Ljava/lang/String;)Ljava/security/Signature;")&&n==1){
         const char *alg=dvm_string_utf8(v,a[0].l);
