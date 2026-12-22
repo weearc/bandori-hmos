@@ -35,15 +35,20 @@ static std::string graphics = "surface pending", touches = "no touch events";
 static std::deque<std::string> touchHistory;
 struct PointerStats { uint64_t down=0, up=0, cancel=0, anomalous=0; bool active=false; };
 static std::map<int32_t, PointerStats> pointers;
-static uint64_t touchEvents=0, touchErrors=0, cancelEvents=0;
-/* 触摸转发到 guest：libsdktrace 导出的线程安全队列（VM worker 在 frame_wait
- * tick 中消费并调用 UnityPlayer.nativeInjectEvent）。 */
+static std::atomic<uint64_t> touchEvents{0},touchErrors{0},cancelEvents{0};
+/* The loader publishes the resident runtime's callbacks as one snapshot. */
 using QueueTouchFn = int(*)(int,int,float,float,int64_t);
-static QueueTouchFn queueTouch = nullptr;
+using QueueTapFn = int(*)(float,float,int64_t);
 using QueueMultiTouchFn = int(*)(const mt_packet*);
-static QueueMultiTouchFn queueMultiTouch = nullptr;
 using ObserveTouchFn=void(*)(uint64_t,int,int,uint64_t,uint64_t);
-static ObserveTouchFn observeTouch=nullptr;
+struct TouchApi {
+    QueueTouchFn single;
+    QueueTapFn tap;
+    QueueMultiTouchFn multi;
+    ObserveTouchFn observe;
+};
+static constexpr TouchApi noTouchApi{};
+static std::atomic<const TouchApi*> touchApi{&noTouchApi};
 static std::thread renderThread;
 static std::atomic<bool> stopRender{false};
 static std::atomic<bool> unityWindowOwned{false};
@@ -819,7 +824,7 @@ static napi_value HostStatus(napi_env env,napi_callback_info) {
 
 static std::string Snapshot() {
     std::lock_guard<std::mutex> guard(lock);
-    std::string s=graphics+"\nevents="+std::to_string(touchEvents)+" errors="+std::to_string(touchErrors)+" cancels="+std::to_string(cancelEvents)+" queueFailures="+std::to_string(enqueueFailures.load())+"\n";
+    std::string s=graphics+"\nevents="+std::to_string(touchEvents.load())+" errors="+std::to_string(touchErrors.load())+" cancels="+std::to_string(cancelEvents.load())+" queueFailures="+std::to_string(enqueueFailures.load())+"\n";
     for(const auto& entry:pointers) { const auto& p=entry.second; s+="id="+std::to_string(entry.first)+" down="+std::to_string(p.down)+" up="+std::to_string(p.up)+" cancel="+std::to_string(p.cancel)+" active="+std::to_string(p.active)+" anomalies="+std::to_string(p.anomalous)+"\n"; }
     return s+touches;
 }
@@ -1089,10 +1094,14 @@ static void Touch(OH_NativeXComponent* c, void* w) {
     // Game-owned XComponent forwards real input only. Per-MOVE diagnostic
     // strings/hilog/ArkTS state notifications compete with the same UI loop.
     const bool diagnosticTouch=!unityWindowOwned.load(std::memory_order_relaxed);
+    const TouchApi& api=*touchApi.load(std::memory_order_acquire);
+    const auto observeTouch=api.observe;
+    const auto queueTouch=api.single;
+    const auto queueMultiTouch=api.multi;
     timespec now{}; clock_gettime(CLOCK_MONOTONIC,&now); uint64_t seq=++touchSequence;
     OH_NativeXComponent_TouchEvent e{}; int rc=OH_NativeXComponent_GetTouchEvent(c,w,&e);
     if(diagnosticTouch)OH_LOG_Print(LOG_APP, LOG_INFO, 0x0000, "NativeProbeTouch", "seq=%{public}llu event_ns=%{public}lld recv_mono_ns=%{public}lld id=%{public}d type=%{public}d count=%{public}u rc=%{public}d", (unsigned long long)seq, (long long)e.timeStamp, (long long)now.tv_sec*1000000000LL+now.tv_nsec, rc?-1:e.id, rc?-1:(int)e.type, rc?0:e.numPoints, rc);
-    if(rc) { if(observeTouch)observeTouch(seq,-1,rc,(uint64_t)now.tv_sec*1000000000ull+now.tv_nsec,(uint64_t)now.tv_sec*1000000000ull+now.tv_nsec); { std::lock_guard<std::mutex> guard(lock); ++touchErrors; } if(diagnosticTouch)Notify(); return; }
+    if(rc) { if(observeTouch)observeTouch(seq,-1,rc,(uint64_t)now.tv_sec*1000000000ull+now.tv_nsec,(uint64_t)now.tv_sec*1000000000ull+now.tv_nsec); touchErrors.fetch_add(1,std::memory_order_relaxed); if(diagnosticTouch)Notify(); return; }
     /* Full host snapshot and changed pointer identity. The optional runtime
      * maps OH DOWN/UP to Android POINTER_DOWN/UP for additional fingers.
      * Coordinates are local pixels; only an explicitly disabled switch uses
@@ -1121,30 +1130,35 @@ static void Touch(OH_NativeXComponent* c, void* w) {
         multiResult=e.numPoints>MT_MAX?-22:queueMultiTouch(&p);
         deliveryResult=multiResult;
     }
-    if(multiResult==-38&&queueTouch && e.numPoints>0) {
+    if(multiResult==-38&&queueTouch) {
         int action=(int)e.type;
-        if(action>=0 && action<=3) {
-            int qrc=queueTouch(action,(int)e.touchPoints[0].id,
-                       e.touchPoints[0].x,e.touchPoints[0].y,
-                       (int64_t)e.timeStamp);
+        if(action>=0 && action<=3 && (e.numPoints||e.type==OH_NATIVEXCOMPONENT_UP||e.type==OH_NATIVEXCOMPONENT_CANCEL)) {
+            const int id=e.numPoints?e.touchPoints[0].id:e.id;
+            const float x=e.numPoints?e.touchPoints[0].x:e.x;
+            const float y=e.numPoints?e.touchPoints[0].y:e.y;
+            int qrc=queueTouch(action,id,x,y,(int64_t)e.timeStamp);
             deliveryResult=qrc;
-            if(diagnosticTouch)OH_LOG_Print(LOG_APP,LOG_INFO,0xFF00,"NativeProbeTouch","TOUCHQ host=1 action=%{public}d id=%{public}d x=%{public}d y=%{public}d rc=%{public}d",action,(int)e.touchPoints[0].id,(int)e.touchPoints[0].x,(int)e.touchPoints[0].y,qrc);
+            if(diagnosticTouch)OH_LOG_Print(LOG_APP,LOG_INFO,0xFF00,"NativeProbeTouch","TOUCHQ host=1 action=%{public}d id=%{public}d x=%{public}d y=%{public}d rc=%{public}d",action,id,(int)x,(int)y,qrc);
         }
     } else if(!queueTouch && e.numPoints>0) {
         if(diagnosticTouch)OH_LOG_Print(LOG_APP,LOG_INFO,0xFF00,"NativeProbeTouch","TOUCHQ host=1 dropped=symbol_missing type=%{public}d points=%{public}u",(int)e.type,e.numPoints);
     }
     if(observeTouch){timespec end{};clock_gettime(CLOCK_MONOTONIC,&end);observeTouch(seq,(int)e.type,deliveryResult,(uint64_t)now.tv_sec*1000000000ull+now.tv_nsec,(uint64_t)end.tv_sec*1000000000ull+end.tv_nsec);}
+    touchEvents.fetch_add(1,std::memory_order_relaxed);
+    if(e.type==OH_NATIVEXCOMPONENT_CANCEL)cancelEvents.fetch_add(1,std::memory_order_relaxed);
+    if(!diagnosticTouch)return;
     char b[1024];
-    if(diagnosticTouch){int n=snprintf(b,sizeof(b),"type=%d points=%u time=%lld",e.type,e.numPoints,(long long)e.timeStamp);
-    for(unsigned i=0;i<e.numPoints && i<OH_NATIVE_XCOMPONENT_MAX_TOUCH_POINTS_NUMBER && n<(int)sizeof(b)-80;i++) n+=snprintf(b+n,sizeof(b)-n," | id=%d x=%.1f y=%.1f",e.touchPoints[i].id,e.touchPoints[i].x,e.touchPoints[i].y);}
-    { std::lock_guard<std::mutex> guard(lock); ++touchEvents;
-    if(e.type==OH_NATIVEXCOMPONENT_CANCEL) { ++cancelEvents; for(auto& entry:pointers) if(entry.second.active) { ++entry.second.cancel; entry.second.active=false; } }
+    int n=snprintf(b,sizeof(b),"type=%d points=%u time=%lld",e.type,e.numPoints,(long long)e.timeStamp);
+    for(unsigned i=0;i<e.numPoints && i<OH_NATIVE_XCOMPONENT_MAX_TOUCH_POINTS_NUMBER && n<(int)sizeof(b)-80;i++) n+=snprintf(b+n,sizeof(b)-n," | id=%d x=%.1f y=%.1f",e.touchPoints[i].id,e.touchPoints[i].x,e.touchPoints[i].y);
+    { std::lock_guard<std::mutex> guard(lock);
+    if(e.type==OH_NATIVEXCOMPONENT_CANCEL) { for(auto& entry:pointers) if(entry.second.active) { ++entry.second.cancel; entry.second.active=false; } }
     else if(e.type==OH_NATIVEXCOMPONENT_DOWN || e.type==OH_NATIVEXCOMPONENT_UP) {
         auto& p=pointers[e.id]; if(e.type==OH_NATIVEXCOMPONENT_DOWN) { ++p.down; if(p.active) ++p.anomalous; p.active=true; }
         else { ++p.up; if(!p.active) ++p.anomalous; p.active=false; }
     }
-    if(diagnosticTouch){touchHistory.emplace_back(b); if (touchHistory.size() > 5) touchHistory.pop_front(); touches.clear(); for (const auto& event : touchHistory) touches += event + "\n";}
-    } if(diagnosticTouch)Notify();
+    touchHistory.emplace_back(b); if (touchHistory.size() > 5) touchHistory.pop_front(); touches.clear(); for (const auto& event : touchHistory) touches += event + "\n";
+    }
+    Notify();
 }
 static OH_NativeXComponent_Callback callbacks={Created,Changed,Destroy,Touch};
 static int32_t Write(OH_AudioRenderer*,void*,void* data,int32_t bytes) {
@@ -1157,7 +1171,7 @@ static int32_t Write(OH_AudioRenderer*,void*,void* data,int32_t bytes) {
 }
 static napi_value Str(napi_env env,const std::string& s) { napi_value out; napi_create_string_utf8(env,s.c_str(),NAPI_AUTO_LENGTH,&out); return out; }
 /* 诊断页直接注入一次 TAP（DOWN+UP）到 guest 触摸队列，绕过 XComponent
- * 触摸回调，用于验证 sdk_input_queue_touch → nativeInjectEvent 链路。 */
+ * 触摸回调，使用独立入口避免给真实输入引入诊断延时。 */
 static napi_value InjectTap(napi_env env,napi_callback_info info) {
     size_t argc=2; napi_value argv[2]={nullptr,nullptr}; double x=1280.0,y=1370.0;
     napi_get_cb_info(env,info,&argc,argv,nullptr,nullptr);
@@ -1165,10 +1179,10 @@ static napi_value InjectTap(napi_env env,napi_callback_info info) {
     if(argc>1) napi_get_value_double(env,argv[1],&y);
     timespec ts{}; clock_gettime(CLOCK_MONOTONIC,&ts);
     int64_t ns=(int64_t)ts.tv_sec*1000000000LL+ts.tv_nsec;
-    int down=queueTouch?queueTouch(0,0,(float)x,(float)y,ns):-1;
-    int up=queueTouch?queueTouch(1,0,(float)x,(float)y,ns):-1;
-    OH_LOG_Print(LOG_APP,LOG_INFO,0xFF00,"NativeProbeTouch","TOUCHQ host_inject=1 x=%{public}d y=%{public}d down=%{public}d up=%{public}d sym=%{public}d",(int)x,(int)y,down,up,queueTouch?1:0);
-    char b[160]; snprintf(b,sizeof(b),"injectTap x=%.0f y=%.0f down=%d up=%d sym=%d",x,y,down,up,queueTouch?1:0);
+    const auto queueTap=touchApi.load(std::memory_order_acquire)->tap;
+    int rc=queueTap?queueTap((float)x,(float)y,ns):-1;
+    OH_LOG_Print(LOG_APP,LOG_INFO,0xFF00,"NativeProbeTouch","TOUCHQ host_inject=1 x=%{public}d y=%{public}d rc=%{public}d sym=%{public}d",(int)x,(int)y,rc,queueTap?1:0);
+    char b[160]; snprintf(b,sizeof(b),"injectTap x=%.0f y=%.0f rc=%d sym=%d",x,y,rc,queueTap?1:0);
     { std::lock_guard<std::mutex> guard(lock); touchHistory.emplace_back(b); if(touchHistory.size()>5) touchHistory.pop_front(); touches.clear(); for(const auto& event:touchHistory) touches+=event+"\n"; }
     Notify();
     return Str(env,b);
@@ -1558,11 +1572,14 @@ static void ExecuteSdkTrace(napi_env,void* data) {
             using SetRotationHost=void(*)(int(*)(void*,int*),void*);
             auto setRotationHost=reinterpret_cast<SetRotationHost>(dlsym(runtime,"sdk_set_display_rotation_host"));
             if(setRotationHost)setRotationHost(RequestHostRotation,nullptr);
-            auto queueTouchSymbol=reinterpret_cast<QueueTouchFn>(dlsym(runtime,"sdk_input_queue_touch"));
-            if(queueTouchSymbol)queueTouch=queueTouchSymbol;
-            queueMultiTouch=reinterpret_cast<QueueMultiTouchFn>(dlsym(runtime,"sdk_input_queue_multitouch"));
-            observeTouch=reinterpret_cast<ObserveTouchFn>(dlsym(runtime,"sdk_input_observe_host"));
-            OH_LOG_Print(LOG_APP,LOG_INFO,0xFF00,"NativeProbeTouch","TOUCH_SYM ok=%{public}d",queueTouchSymbol?1:0);
+            static const TouchApi api{
+                reinterpret_cast<QueueTouchFn>(dlsym(runtime,"sdk_input_queue_touch")),
+                reinterpret_cast<QueueTapFn>(dlsym(runtime,"sdk_input_queue_tap")),
+                reinterpret_cast<QueueMultiTouchFn>(dlsym(runtime,"sdk_input_queue_multitouch")),
+                reinterpret_cast<ObserveTouchFn>(dlsym(runtime,"sdk_input_observe_host"))
+            };
+            touchApi.store(&api,std::memory_order_release);
+            OH_LOG_Print(LOG_APP,LOG_INFO,0xFF00,"NativeProbeTouch","TOUCH_SYM ok=%{public}d",api.single?1:0);
             using SetAudioVolumeHost=void(*)(int(*)(void*,int,int*),void*);
             auto setAudioVolumeHost=reinterpret_cast<SetAudioVolumeHost>(dlsym(runtime,"sdk_set_audio_volume_host"));
             if(setAudioVolumeHost)setAudioVolumeHost(QueryHostAudioVolume,nullptr);

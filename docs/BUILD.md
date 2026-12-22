@@ -42,6 +42,8 @@ powershell -ExecutionPolicy Bypass -File tools\build_native.ps1
 
 运行时组装脚本拒绝覆盖已有输出目录。再次构建前将需要保留的输出移到仓外。更换 APK 时同步更新本地输入、资源表和清单，避免复用其他版本的文件。
 
+默认构建关闭逐指令统计、全堆与类表巡检、触摸跟踪和 GC 目录双查。需要分析这些路径时，在构建前设置 `$env:BANDORI_DIAGNOSTICS = '1'`。恢复默认构建时将其设为 `'0'` 并重新编译。这个选项不改变 GC 的启用策略。
+
 可按需使用以下命令单独生成或核对输入。
 
 ```powershell

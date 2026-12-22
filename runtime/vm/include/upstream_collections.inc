@@ -18,7 +18,11 @@
  * Anything else stays an external class and goes to the host stubs.
  */
 /* Extracted and adapted by extract_collections.py; see collections-provenance.json. */
-struct rt_list { uint32_t cap, size, mod_count; dvm_ref items[]; };
+struct rt_list {
+   struct dvm *owner_vm;
+   uint32_t cap, size, mod_count;
+   dvm_ref items[];
+};
 struct rt_map {
    uint32_t cap, size, ci, sorted, mod_count;
    bool weak_keys;
@@ -28,9 +32,54 @@ struct rt_map {
    struct { dvm_ref k, v, node; uint64_t key_generation; } e[];
 };
 
-/* No collector is installed yet. A WeakHashMap must nevertheless avoid pinning
- * keys, and a discarded temporary's reused heap slot must not become its key.
- * Allocation generations supply that identity check without rooting the key. */
+/* Each occupied slot owns one pin per strong edge, including duplicates.
+ * Weak keys use the allocation generation instead of a pin. During VM teardown
+ * slots may already have been destroyed, so no references may be followed. */
+static void list_release_range(struct rt_list *l, uint32_t begin, uint32_t end)
+{
+   for (uint32_t i = begin; i < end; ++i)
+      if (l->items[i]) (void)dvm_gc_release_owned_pin(l->owner_vm, l->items[i]);
+}
+
+static void list_release_items(struct rt_list *l)
+{
+   list_release_range(l, 0, l->size);
+   l->size = 0;
+}
+
+static void list_gc_destroy(void *data)
+{
+   struct rt_list *l = data;
+   if (l && l->owner_vm && !l->owner_vm->gc_destroying) list_release_items(l);
+   free(l);
+}
+
+static void map_release_pair(struct rt_map *mp, uint32_t i)
+{
+   if (!mp->weak_keys && mp->e[i].k) dvm_unpin(mp->owner_vm, mp->e[i].k);
+   if (mp->e[i].v) dvm_unpin(mp->owner_vm, mp->e[i].v);
+}
+
+/* Single-entry removal returns the old value and keeps its native borrow. */
+static void map_discard_pairs(struct rt_map *mp)
+{
+   for (uint32_t i = 0; i < mp->size; ++i) {
+      if (!mp->weak_keys && mp->e[i].k) (void)dvm_gc_release_owned_pin(mp->owner_vm, mp->e[i].k);
+      if (mp->e[i].v) (void)dvm_gc_release_owned_pin(mp->owner_vm, mp->e[i].v);
+   }
+}
+
+static dvm_ref replace_pinned(struct dvm *vm, dvm_ref *slot, dvm_ref value)
+{
+   dvm_ref old = *slot;
+   if (old != value) {
+      if (value) dvm_pin(vm, value);
+      *slot = value;
+      if (old) dvm_unpin(vm, old);
+   }
+   return old;
+}
+
 static dvm_ref map_erase_at(struct dvm *, dvm_ref, uint32_t);
 static void map_expunge_stale(struct dvm *vm, dvm_ref self)
 {
@@ -69,11 +118,13 @@ static bool list_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
    (void)args; (void)nargs; (void)out;
    struct dvm_object *o = dvm__obj(vm, self);
    if (!o) RETV();
-   free(o->data);
+   if (o->data_destroy) o->data_destroy(o->data); else free(o->data);
    o->data = calloc(1, sizeof(struct rt_list) + 8 * sizeof(dvm_ref));
    o->data_destroy = list_gc_destroy;
-   if (o->data) ((struct rt_list *)o->data)->cap = 8;
    if (!o->data) { dvm__throw(vm,"java/lang/OutOfMemoryError","collection storage"); return false; }
+   struct rt_list *l = o->data;
+   l->owner_vm = vm;
+   l->cap = 8;
    RETV();
 }
 
@@ -157,7 +208,7 @@ static bool list_clear(struct dvm *vm, dvm_ref self, const union dvm_value *args
 {
    (void)args; (void)nargs; (void)out;
    struct rt_list *l = list_of(vm, self);
-   if (l) { l->size = 0; ++l->mod_count; }
+   if (l) { list_release_items(l); ++l->mod_count; }
    RETV();
 }
 
@@ -185,6 +236,7 @@ static bool list_remove(struct dvm *vm, dvm_ref self, const union dvm_value *arg
    memmove(&l->items[i], &l->items[i + 1], (l->size - (uint32_t)i - 1) * sizeof(dvm_ref));
    --l->size;
    ++l->mod_count;
+   if (old) dvm_unpin(vm, old);
    RETL(old);
 }
 
@@ -226,13 +278,16 @@ static bool list_remove_obj(struct dvm *vm, dvm_ref self,
    (void)nargs;
    struct rt_list *l = list_of(vm, self);
    for (uint32_t i = 0; l && i < l->size; ++i) {
-      bool hit = key_eq(vm, ARG(0).l, l->items[i]);
+      dvm_ref candidate = l->items[i];
+      bool hit = key_eq(vm, ARG(0).l, candidate);
       if (dvm_exception(vm)) return false;
-      if (!hit) continue;
+      l = list_of(vm, self); /* equals may resize or mutate the list */
+      if (!hit || !l || i >= l->size || l->items[i] != candidate) continue;
       memmove(&l->items[i], &l->items[i + 1],
               (l->size - i - 1) * sizeof(dvm_ref));
       --l->size;
       ++l->mod_count;
+      if (candidate) dvm_unpin(vm, candidate);
       RETI(1);
    }
    RETI(0);
@@ -281,8 +336,7 @@ static bool list_set(struct dvm *vm, dvm_ref self, const union dvm_value *args,
    struct rt_list *l = list_of(vm, self);
    uint32_t i = (uint32_t)ARG(0).i;
    if (!l || (uint32_t)i >= l->size) { dvm__throw(vm,"java/lang/IndexOutOfBoundsException","list index"); return false; }
-   dvm_ref old = l->items[i];
-   l->items[i] = ARG(1).l;
+   dvm_ref old = replace_pinned(vm, &l->items[i], ARG(1).l);
    RETL(old);
 }
 
@@ -335,9 +389,8 @@ static int64_t map_find_key(struct dvm *vm, dvm_ref self, dvm_ref key)
 
 static void map_destroy(void *data) {
    struct rt_map *mp = data;
-   if (mp && mp->weak_keys && mp->owner_vm)
-      for (uint32_t i = 0; i < mp->size; ++i)
-         dvm_unpin(mp->owner_vm, mp->e[i].v);
+   if (mp && mp->owner_vm && !mp->owner_vm->gc_destroying)
+      map_discard_pairs(mp);
    free(data);
 }
 
@@ -399,13 +452,9 @@ static bool map_put(struct dvm *vm, dvm_ref self, const union dvm_value *args,
    mp = o ? o->data : NULL;
    if (!mp) { dvm__throw(vm,"java/lang/OutOfMemoryError","map storage"); return false; }
    if (found >= 0) {
-      dvm_ref old = mp->e[found].v;
-      if (mp->weak_keys) dvm_pin(vm, ARG(1).l);
-      mp->e[found].v = ARG(1).l;
+      dvm_ref old = replace_pinned(vm, &mp->e[found].v, ARG(1).l);
       if (mp->e[found].node)
          (void)dvm_set_field(vm, mp->e[found].node, "value", "Ljava/lang/Object;", ARG(1));
-      if (mp->weak_keys) dvm_unpin(vm, old);
-      else dvm_pin(vm, ARG(1).l);
       RETL(old);
    }
    uint32_t position = mp->size;
@@ -486,11 +535,11 @@ static dvm_ref map_erase_at(struct dvm *vm, dvm_ref self, uint32_t index)
    struct rt_map *mp = o ? o->data : NULL;
    if (mp && index < mp->size) {
       dvm_ref old = mp->e[index].v;
-      if (mp->weak_keys) dvm_unpin(vm, old);
       if (mp->e[index].node) {
          (void)dvm_set_field(vm, mp->e[index].node, "owner", "Ljava/lang/Object;", (union dvm_value){0});
          dvm_unpin(vm, mp->e[index].node);
       }
+      map_release_pair(mp, index);
       memmove(mp->e + index, mp->e + index + 1,
               (mp->size - index - 1) * sizeof mp->e[0]);
       --mp->size;
@@ -526,8 +575,7 @@ static bool map_clear(struct dvm *vm, dvm_ref self, const union dvm_value *args,
    struct dvm_object *o = dvm__obj(vm, self);
    struct rt_map *mp = o ? o->data : NULL;
    if (mp) {
-      if (mp->weak_keys)
-         for (uint32_t i = 0; i < mp->size; ++i) dvm_unpin(vm, mp->e[i].v);
+      map_discard_pairs(mp);
       for (uint32_t i = 0; i < mp->size; ++i) if (mp->e[i].node) {
          (void)dvm_set_field(vm, mp->e[i].node, "owner", "Ljava/lang/Object;", (union dvm_value){0});
          dvm_unpin(vm, mp->e[i].node);

@@ -516,13 +516,20 @@ memory:
 fail:
  free(o.data);return true;
 }
-static struct dvm_object* text(struct dvm* v,dvm_ref ref){if(!gc_operation_admit(v,ref)){
+/* A failed borrow is distinct from a valid receiver of another type. */
+static bool lookup_text(struct dvm *v,dvm_ref ref,struct dvm_object **out){
+ if(!gc_operation_lookup(v,ref,out))return false;
+ if(*out&&(!(*out)->cls||strcmp((*out)->cls->name,"java/lang/String")))*out=NULL;
+ return true;
+}
+static struct dvm_object* text(struct dvm* v,dvm_ref ref){
+ struct dvm_object *o;
+ if(lookup_text(v,ref,&o))return o;
  static _Atomic unsigned rejected;
  if(atomic_fetch_add_explicit(&rejected,1,memory_order_relaxed)<4)
   sdk_trace_fprintf(stderr,"GC_TEXT_REJECT caller=%p gil=%d\n",__builtin_return_address(0),(int)dvm_gil_held(v));
  return NULL;
 }
-struct dvm_object* o=dvm__obj(v,ref);return o&&o->cls&&!strcmp(o->cls->name,"java/lang/String")?o:NULL;}
 /* Internal VM strings may encode isolated UTF16 surrogates; preserve them. */
 static bool index_text(struct dvm* v,struct dvm_object* o){
  struct gc_operation_pin gc_pin_o __attribute__((cleanup(gc_operation_pin_end)));
@@ -557,12 +564,15 @@ static bool string_runtime_okio_utf8_operation(struct dvm *v,dvm_ref self,const 
  if((uint64_t)(end-begin)*3>INT32_MAX){dvm__throw(v,"java/lang/OutOfMemoryError","UTF8 buffer");return true;}
  dvm_ref bytes=dvm_new_array(v,'B',"B",(uint32_t)(end-begin)*3);if(!bytes)return true;
  unsigned char *b=({const dvm_ref gc_payload_ref_110=(bytes);if(!gc_operation_admit(v,gc_payload_ref_110))return 0;dvm_array_data(v,gc_payload_ref_110);});uint32_t count=0;
+ const struct dvm_object *source=text(v,gc_ref_s_103);
+ if(!source||(!b&&begin<end))return false;
+ const uint16_t *units=source->string_units;
  for(int32_t i=begin;i<end;i++){
-  uint32_t c=text(v,gc_ref_s_103)->string_units[i];
+  uint32_t c=units[i];
   if(c<0x80)b[count++]=(unsigned char)c;
   else if(c<0x800){b[count++]=0xc0|(c>>6);b[count++]=0x80|(c&63);}
   else if(c<0xd800||c>0xdfff){b[count++]=0xe0|(c>>12);b[count++]=0x80|((c>>6)&63);b[count++]=0x80|(c&63);}
-  else if(c<=0xdbff&&i+1<end&&text(v,gc_ref_s_103)->string_units[i+1]>=0xdc00&&text(v,gc_ref_s_103)->string_units[i+1]<=0xdfff){c=0x10000+((c-0xd800)<<10)+(text(v,gc_ref_s_103)->string_units[++i]-0xdc00);b[count++]=0xf0|(c>>18);b[count++]=0x80|((c>>12)&63);b[count++]=0x80|((c>>6)&63);b[count++]=0x80|(c&63);}
+  else if(c<=0xdbff&&i+1<end&&units[i+1]>=0xdc00&&units[i+1]<=0xdfff){c=0x10000+((c-0xd800)<<10)+(units[++i]-0xdc00);b[count++]=0xf0|(c>>18);b[count++]=0x80|((c>>12)&63);b[count++]=0x80|((c>>6)&63);b[count++]=0x80|(c&63);}
   else b[count++]='?';
  }
  const dvm_ref gc_ref_o_104=(self); if(!gc_operation_admit(v,gc_ref_o_104))return false;struct dvm_method *write=dvm__obj(v,gc_ref_o_104)?dvm_find_method(v,dvm__obj(v,gc_ref_o_104)->cls,"write","([BII)Lokio/Buffer;"):NULL;
@@ -1808,17 +1818,21 @@ static bool string_runtime_call_operation(struct dvm* v,const char* c,const char
   * difference.  Used by Collections.sort on the parameter lists built from
   * the original request map. */
  if((IS("compareTo","(Ljava/lang/String;)I")||IS("compareTo","(Ljava/lang/Object;)I"))&&n==1){
-  const dvm_ref gc_ref_source_145=(self); if(!gc_operation_admit(v,gc_ref_source_145))return true;if(!text(v,gc_ref_source_145))return false;
+  struct dvm_object *source;
+  if(!lookup_text(v,self,&source))return true;
+  if(!source)return false;
   if(!a[0].l){dvm__throw(v,"java/lang/NullPointerException","compareTo String");return true;}
-  const dvm_ref gc_ref_other_146=(a[0].l); if(!gc_operation_admit(v,gc_ref_other_146))return true;
-  if(!text(v,gc_ref_other_146)){dvm__throw(v,"java/lang/ClassCastException","compareTo argument");return true;}
-  if(!index_text(v,text(v,gc_ref_source_145))||!index_text(v,text(v,gc_ref_other_146)))return true;
-  uint32_t count=text(v,gc_ref_source_145)->string_length<text(v,gc_ref_other_146)->string_length?text(v,gc_ref_source_145)->string_length:text(v,gc_ref_other_146)->string_length;
+  struct dvm_object *other;
+  if(!lookup_text(v,a[0].l,&other))return true;
+  if(!other){dvm__throw(v,"java/lang/ClassCastException","compareTo argument");return true;}
+  /* The operation borrows both bodies. No guest call runs during comparison. */
+  if(!index_text(v,source)||!index_text(v,other))return true;
+  uint32_t count=source->string_length<other->string_length?source->string_length:other->string_length;
   for(uint32_t i=0;i<count;++i){
-   uint16_t left=text(v,gc_ref_source_145)->string_units[i],right=text(v,gc_ref_other_146)->string_units[i];
+   uint16_t left=source->string_units[i],right=other->string_units[i];
    if(left!=right){out->i=(int32_t)left-(int32_t)right;return true;}
   }
-  out->i=(int32_t)text(v,gc_ref_source_145)->string_length-(int32_t)text(v,gc_ref_other_146)->string_length;return true;
+  out->i=(int32_t)source->string_length-(int32_t)other->string_length;return true;
  }
  if(IS("toCharArray","()[C")&&n==0){
   const dvm_ref gc_ref_source_147=(self); if(!gc_operation_admit(v,gc_ref_source_147))return true;if(!text(v,gc_ref_source_147))return false;
@@ -1828,26 +1842,32 @@ static bool string_runtime_call_operation(struct dvm* v,const char* c,const char
   return true;
  }
  if(IS("charAt","(I)C")&&n==1){
-  const dvm_ref gc_ref_source_148=(self); if(!gc_operation_admit(v,gc_ref_source_148))return true;if(!text(v,gc_ref_source_148))return false;
-  if(!index_text(v,text(v,gc_ref_source_148)))return true;
+  struct dvm_object *source;
+  if(!lookup_text(v,self,&source))return true;
+  if(!source)return false;
+  if(!index_text(v,source))return true;
   int32_t index=a[0].i;
-  if(index<0||(uint32_t)index>=text(v,gc_ref_source_148)->string_length){dvm__throw(v,"java/lang/StringIndexOutOfBoundsException","charAt index");return true;}
-  out->i=text(v,gc_ref_source_148)->string_units[(uint32_t)index];return true;
+  if(index<0||(uint32_t)index>=source->string_length){dvm__throw(v,"java/lang/StringIndexOutOfBoundsException","charAt index");return true;}
+  out->i=source->string_units[(uint32_t)index];return true;
  }
  if(IS("subSequence","(II)Ljava/lang/CharSequence;")&&n==2){
-  const dvm_ref gc_ref_source_149=(self); if(!gc_operation_admit(v,gc_ref_source_149))return true;if(!text(v,gc_ref_source_149))return false;
-  if(!index_text(v,text(v,gc_ref_source_149)))return true;
+  struct dvm_object *source;
+  if(!lookup_text(v,self,&source))return true;
+  if(!source)return false;
+  if(!index_text(v,source))return true;
   int32_t begin=a[0].i,end=a[1].i;
-  if(begin<0||end<begin||(uint32_t)end>text(v,gc_ref_source_149)->string_length){dvm__throw(v,"java/lang/StringIndexOutOfBoundsException","subSequence bounds");return true;}
-  out->l=from_units(v,text(v,gc_ref_source_149)->string_units+begin,end-begin);return true;
+  if(begin<0||end<begin||(uint32_t)end>source->string_length){dvm__throw(v,"java/lang/StringIndexOutOfBoundsException","subSequence bounds");return true;}
+  out->l=from_units(v,source->string_units+begin,end-begin);return true;
  }
  if(IS("trim","()Ljava/lang/String;")){
-  const dvm_ref gc_ref_source_150=(self); if(!gc_operation_admit(v,gc_ref_source_150))return true;if(!text(v,gc_ref_source_150))return false;
-  if(!index_text(v,text(v,gc_ref_source_150)))return true;
-  uint32_t start=0,end=text(v,gc_ref_source_150)->string_length;
-  while(start<end&&text(v,gc_ref_source_150)->string_units[start]<=0x20)start++;
-  while(end>start&&text(v,gc_ref_source_150)->string_units[end-1]<=0x20)end--;
-  out->l=from_units(v,text(v,gc_ref_source_150)->string_units+start,(int)(end-start));return true;
+  struct dvm_object *source;
+  if(!lookup_text(v,self,&source))return true;
+  if(!source)return false;
+  if(!index_text(v,source))return true;
+  uint32_t start=0,end=source->string_length;
+  while(start<end&&source->string_units[start]<=0x20)start++;
+  while(end>start&&source->string_units[end-1]<=0x20)end--;
+  out->l=from_units(v,source->string_units+start,(int)(end-start));return true;
  }
  /* Java String.replace(CharSequence,CharSequence): literal, non-regex
   * replacement.  The receiver must be a genuine VM String; the two arguments
@@ -1863,16 +1883,18 @@ static bool string_runtime_call_operation(struct dvm* v,const char* c,const char
   * returns this when oldChar == newChar or when no unit matches; otherwise
   * the result is a fresh String built from the replaced units. */
  if(IS("replace","(CC)Ljava/lang/String;")&&n==2){
-  const dvm_ref gc_ref_source_152=(self); if(!gc_operation_admit(v,gc_ref_source_152))return true;if(!text(v,gc_ref_source_152))return false;
-  if(!index_text(v,text(v,gc_ref_source_152)))return true;
+  struct dvm_object *source;
+  if(!lookup_text(v,self,&source))return true;
+  if(!source)return false;
+  if(!index_text(v,source))return true;
   uint16_t old_unit=(uint16_t)a[0].i,new_unit=(uint16_t)a[1].i;
   if(old_unit==new_unit){out->l=self;return true;}
-  uint32_t length=text(v,gc_ref_source_152)->string_length;
+  uint32_t length=source->string_length;
   uint16_t* units=malloc((size_t)(length?length:1)*sizeof *units);
   if(!units){dvm__throw(v,"java/lang/OutOfMemoryError","String.replace");return true;}
   bool changed=false;
   for(uint32_t i=0;i<length;++i){
-   units[i]=text(v,gc_ref_source_152)->string_units[i];
+   units[i]=source->string_units[i];
    if(units[i]==old_unit){units[i]=new_unit;changed=true;}
   }
   out->l=changed?from_units(v,units,(int)length):self;
@@ -1901,42 +1923,51 @@ static bool string_runtime_call_operation(struct dvm* v,const char* c,const char
  bool indexof=IS("indexOf","(Ljava/lang/String;)I")||IS("indexOf","(Ljava/lang/String;I)I");
  bool lastindexof=IS("lastIndexOf","(Ljava/lang/String;)I")||IS("lastIndexOf","(Ljava/lang/String;I)I");
  if(!length&&!empty&&!hash&&!starts&&!ends&&!contains&&!substring&&!indexof&&!lastindexof)return false;
- const dvm_ref gc_ref_source_154=(self); if(!gc_operation_admit(v,gc_ref_source_154))return true;if(!text(v,gc_ref_source_154))return false;
+ struct dvm_object *source;
+ if(!lookup_text(v,self,&source))return true;
+ if(!source)return false;
  if(substring){
-  if(!index_text(v,text(v,gc_ref_source_154)))return true;
-  uint32_t size=text(v,gc_ref_source_154)->string_length;int64_t begin=a[0].i,end=n==2?(int64_t)a[1].i:(int64_t)size;
+  if(!index_text(v,source))return true;
+  uint32_t size=source->string_length;int64_t begin=a[0].i,end=n==2?(int64_t)a[1].i:(int64_t)size;
   if(begin<0||begin>(int64_t)size||end<begin||end>(int64_t)size){dvm__throw(v,"java/lang/StringIndexOutOfBoundsException","substring range");return true;}
-  out->l=from_units(v,text(v,gc_ref_source_154)->string_units+begin,(int)(end-begin));return true;
+  out->l=from_units(v,source->string_units+begin,(int)(end-begin));return true;
  }
- dvm_ref needle_ref=0;
- if(starts||ends||contains||indexof||lastindexof){if(!a[0].l){dvm__throw(v,"java/lang/NullPointerException","String argument");return true;}needle_ref=a[0].l;if(!text(v,needle_ref))return false;}
- if(!index_text(v,text(v,gc_ref_source_154)))return true;
- uint32_t size=text(v,gc_ref_source_154)->string_length;
+ struct dvm_object *needle=NULL;
+ if(starts||ends||contains||indexof||lastindexof){
+  if(!a[0].l){dvm__throw(v,"java/lang/NullPointerException","String argument");return true;}
+  needle=text(v,a[0].l);
+  if(!needle)return false;
+ }
+ if(!index_text(v,source))return true;
+ uint32_t size=source->string_length;
  if(length){out->i=(int32_t)size;return true;}if(empty){out->i=size==0;return true;}
- if(hash){uint32_t h=0;for(uint32_t i=0;i<size;i++)h=h*31+text(v,gc_ref_source_154)->string_units[i];out->i=(int32_t)h;return true;}
- if(!index_text(v,text(v,needle_ref)))return true;
- uint32_t count=text(v,needle_ref)->string_length;
+ if(hash){uint32_t h=0;for(uint32_t i=0;i<size;i++)h=h*31+source->string_units[i];out->i=(int32_t)h;return true;}
+ if(!index_text(v,needle))return true;
+ /* The operation keeps both UTF-16 buffers borrowed until the search ends. */
+ const uint16_t *haystack=source->string_units,*pattern=needle->string_units;
+ const size_t pattern_bytes=(size_t)needle->string_length*sizeof *pattern;
+ uint32_t count=needle->string_length;
  if(indexof){
   int64_t start=n==2?a[1].i:0;if(start<0)start=0;
   if(!count){out->i=(int32_t)((uint64_t)start>size?size:start);return true;}
   if(count>size||(uint64_t)start>size-count){out->i=-1;return true;}
-  out->i=-1;for(uint32_t i=(uint32_t)start;i<=size-count;i++)if(!memcmp(text(v,gc_ref_source_154)->string_units+i,text(v,needle_ref)->string_units,(size_t)count*2)){out->i=(int32_t)i;break;}return true;
+  out->i=-1;for(uint32_t i=(uint32_t)start;i<=size-count;i++)if(!memcmp(haystack+i,pattern,pattern_bytes)){out->i=(int32_t)i;break;}return true;
  }
  if(lastindexof){
   /* Java String.lastIndexOf: a negative fromIndex is -1 even for an empty
-   * text(v,needle_ref); otherwise search backward from min(fromIndex, length-count). */
+   * needle. Otherwise search backward from min(fromIndex, length-count). */
   int64_t start=n==2?a[1].i:(int64_t)size;
   if(start<0){out->i=-1;return true;}
   if(!count){out->i=(int32_t)((uint64_t)start>size?size:start);return true;}
   if(count>size){out->i=-1;return true;}
   if((uint64_t)start>size-count)start=(int64_t)(size-count);
-  out->i=-1;for(int64_t i=start;i>=0;--i)if(!memcmp(text(v,gc_ref_source_154)->string_units+i,text(v,needle_ref)->string_units,(size_t)count*2)){out->i=(int32_t)i;break;}return true;
+  out->i=-1;for(int64_t i=start;i>=0;--i)if(!memcmp(haystack+i,pattern,pattern_bytes)){out->i=(int32_t)i;break;}return true;
  }
  out->i=0;if(count>size)return true;
- if(contains){for(uint32_t i=0;i<=size-count;i++)if(!memcmp(text(v,gc_ref_source_154)->string_units+i,text(v,needle_ref)->string_units,(size_t)count*2)){out->i=1;break;}return true;}
+ if(contains){for(uint32_t i=0;i<=size-count;i++)if(!memcmp(haystack+i,pattern,pattern_bytes)){out->i=1;break;}return true;}
  int64_t offset=ends?(int64_t)size-count:(n==2?a[1].i:0);
  if(offset<0||(uint64_t)offset>size-count)return true;
- out->i=!memcmp(text(v,gc_ref_source_154)->string_units+(size_t)offset,text(v,needle_ref)->string_units,(size_t)count*2);return true;
+ out->i=!memcmp(haystack+(size_t)offset,pattern,pattern_bytes);return true;
 }
 bool string_runtime_call(struct dvm* v,const char* c,const char* m,const char* sig,dvm_ref self,const union dvm_value* a,int n,union dvm_value* out){
  struct gc_operation operation __attribute__((cleanup(gc_operation_end)));

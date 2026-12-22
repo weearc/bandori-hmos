@@ -45,12 +45,14 @@ void dvm_gc_directory_snapshot(struct dvm_gc_directory_stats *s){
 }
 /* The ONLY retained fixed-address query. Enabled as an oracle in dual mode.
  * The bounds/live predicate below is shared so null/dead IDs preserve NULL. */
+#if DVM_ID_DIRECTORY_DUAL
 static struct dvm_object *gc_dir_legacy_slot(struct dvm *vm,dvm_ref ref){
  if(!vm||!ref||ref>vm->heap_cap||!vm->heap_blocks)return NULL;
  uint32_t i=ref-1u;
  if(i/DVM_HEAP_BLOCK>=vm->heap_nblocks||!vm->heap_blocks[i/DVM_HEAP_BLOCK])return NULL;
  return &vm->heap_blocks[i/DVM_HEAP_BLOCK][i%DVM_HEAP_BLOCK];
 }
+#endif
 static struct dvm_object *gc_dir_lookup(struct dvm *vm,dvm_ref ref,bool live){
  gc_dir_error=GC_DIR_OK;
  struct dvm_object *o=NULL;
@@ -77,11 +79,15 @@ static struct dvm_object *gc_dir_lookup(struct dvm *vm,dvm_ref ref,bool live){
  }
 #endif
  if(!o||(live&&!o->live))goto missing;
+#ifdef BANDORI_DIAGNOSTICS
  atomic_fetch_add_explicit(&gc_dir_hits,1,memory_order_relaxed);
+#endif
  return o;
 missing:
  gc_dir_error=GC_DIR_INVALID_REF;
+#ifdef BANDORI_DIAGNOSTICS
  atomic_fetch_add_explicit(&gc_dir_misses,1,memory_order_relaxed);
+#endif
  return NULL;
 }
 static struct dvm_object *heap_slot(struct dvm *vm,dvm_ref ref){

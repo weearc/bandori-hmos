@@ -30,6 +30,7 @@ def player_source(body):
     end=body.index('\n  }\n }\n unity_attach_debug_snapshot("frame_wait_end");',start)
     body=body[:start]+'''   int host_foreground=sdk_app_vm_is_foreground();
    if(!host_foreground&&!app_paused){
+    touch_publish(NULL);
     focus.i=0;lifecycle_call(s,"onWindowFocusChanged","(Z)V",&focus,1);
     bool paused=lifecycle_call(s,"onPause","()V",NULL,0);
     bool stopped=paused&&lifecycle_call(s,"onStop","()V",NULL,0);
@@ -42,7 +43,7 @@ def player_source(body):
     bool started=!blocked&&((guarded&&resume_started)||lifecycle_call(s,"onStart","()V",NULL,0));
     if(guarded&&started)resume_started=true;
     bool resumed=started&&lifecycle_call(s,"onResume","()V",NULL,0);
-    if(resumed){app_paused=false;dvm_lifetime_note(s->vm,"APP_VM_RESUMED retained=1");
+    if(resumed){app_paused=false;touch_publish(s);dvm_lifetime_note(s->vm,"APP_VM_RESUMED retained=1");
      resume_verify=guarded;resume_since=perf_now();resume_steps=s->vm->steps;resume_submissions=egl_window_runtime_successful_submissions();
     }else if(guarded&&!blocked){resume_fault=true;
      require_record(s,fprintf(s->file,"event=RESUME_FAIL_FAST attempts=1 started_completed=%d restart_required=1 in_process_rebuild_unsafe=1\\n",resume_started));
@@ -61,7 +62,8 @@ def player_source(body):
     }
    }'''+body[end:]
     anchor=' unity_attach_debug_snapshot("frame_wait_end");'
-    body=body.replace(anchor,''' dvm_lifetime_note(s->vm,"APP_VM_DRIVER_END");
+    body=body.replace(anchor,''' touch_publish(NULL);
+ dvm_lifetime_note(s->vm,"APP_VM_DRIVER_END");
  if(!app_paused){lifecycle_call(s,"onPause","()V",NULL,0);lifecycle_call(s,"onStop","()V",NULL,0);}
  lifecycle_call(s,"onDestroy","()V",NULL,0);
 '''+anchor,1)

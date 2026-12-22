@@ -140,17 +140,19 @@ void dvm_lifetime_note(struct dvm *vm,const char *event)
 }
 static void lifetime_call(struct dvm *vm,const struct dvm_method *m)
 {
+   const char *owner=m&&m->cls?m->cls->name:"?",*name=m?m->name:"?";
+#ifdef BANDORI_DIAGNOSTICS
    /* No lock or allocation in a signal. An already-active writer can finish
     * its spare slot; later writers skip until all snapshot readers finish. */
    if(atomic_load_explicit(&lifetime_dumping,memory_order_acquire))return;
    unsigned seq=atomic_load_explicit(&lifetime_sequence,memory_order_relaxed),slot=seq%31;
-   const char *owner=m&&m->cls?m->cls->name:"?",*name=m?m->name:"?";
    int n=snprintf(lifetime_calls[slot],sizeof lifetime_calls[slot],
       "GUEST_CALL seq=%u tid=%ld guest_thread=%u method=%s.%s%s\n",seq,
       (long)syscall(SYS_gettid),vm->cur_thread,owner,name,m&&m->sig?m->sig:"");
    lifetime_lengths[slot]=n<0?0:(unsigned)n<sizeof lifetime_calls[slot]?(unsigned)n:sizeof lifetime_calls[slot]-1;
    atomic_store_explicit(&lifetime_sequence,seq+1,memory_order_release);
    if(large_after){FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/large-alloc.txt","a");if(f){dprintf(fileno(f),"AFTER ");(void)write(fileno(f),lifetime_calls[slot],lifetime_lengths[slot]);fclose(f);}--large_after;}
+#endif
    if((!strcmp(name,"exit")||!strcmp(name,"halt"))&&
          (!strcmp(owner,"java/lang/System")||!strcmp(owner,"java/lang/Runtime")))dvm_lifetime_note(vm,"guest_exit_api");
    if(!strcmp(name,"finish")||!strcmp(name,"finishAffinity")||
@@ -158,11 +160,12 @@ static void lifetime_call(struct dvm *vm,const struct dvm_method *m)
 }
 
 #ifdef LUNARIA_UNITY_PLAYER_PROBE
+#include "task_step_profile.inc"
+#ifdef BANDORI_DIAGNOSTICS
 /* Exclusive DEX instruction counts, local to the executing host thread.
  * A decreasing task budget identifies a new execution slice. Native work
  * contributes zero DEX instructions; no budget or business result changes. */
 #define JSON_HOT_CAP 4096
-#include "task_step_profile.inc"
 struct json_hot_entry { const struct dvm_method *method; uint64_t steps; };
 static _Thread_local struct {struct dvm *vm;dvm_ref thread;uint64_t last;unsigned overflow;struct json_hot_entry entries[JSON_HOT_CAP];} json_hot;
 static void json_hot_tick(struct dvm *v,const struct dvm_method *m){
@@ -193,6 +196,7 @@ static void json_hot_report(unsigned id,const struct json_hot_entry *before){
  }
  fclose(f);errno=saved;
 }
+#endif
 #endif
 
 /* getenv() is a linear walk of the environment, comparing every entry: this
@@ -455,20 +459,21 @@ static dvm_ref heap_alloc(struct dvm *vm)
    }
    if (vm->heap_size == vm->heap_cap && !gc_dir_extend(vm)) return 0;
    dvm_ref r = ++vm->heap_size;
-   atomic_init(&heap_slot(vm, r)->gc_self, heap_slot(vm, r));
-   if (!vm_arena_object_start_set(heap_slot(vm,r),true)) {
+   struct dvm_object *o = heap_slot(vm, r);
+   atomic_init(&o->gc_self, o);
+   if (!vm_arena_object_start_set(o,true)) {
       --vm->heap_size;
       fprintf(stderr,"GC1_ALLOCATION_FAILED reason=object_start_registration ref=%u\n",r);
       return 0;
    }
    if (!gen_heap_publish(vm,r,false)) {
-      vm_arena_object_start_set(heap_slot(vm,r),false);
+      vm_arena_object_start_set(o,false);
       --vm->heap_size;
       return 0;
    }
-   heap_slot(vm, r)->identity_generation = ++vm->next_object_identity;
-   heap_slot(vm, r)->live = true;
-   dvm_gc_native_touch(vm,r,heap_slot(vm,r));
+   o->identity_generation = ++vm->next_object_identity;
+   o->live = true;
+   dvm_gc_native_touch(vm,r,o);
    return r;
 }
 
@@ -507,6 +512,7 @@ static void heap_free(struct dvm *vm, dvm_ref ref)
    if (!o || !o->live || o->pins || o->gc_strong_handles) return;
    if(o->gc_body_borrows || o->gc_payload_borrows){o->gc_flags|=DVM_GC_DEFERRED_FREE;return;}
    dvm_gc_forget_identity(vm,ref,o->identity_generation);
+#ifdef BANDORI_DIAGNOSTICS
    /* A runtime payload pointer that has drifted into a class name/desc
     * buffer is the signature of the corruption this build is chasing; report
     * it here as the object is reclaimed (cheap: frees are rare) so the guest
@@ -518,6 +524,7 @@ static void heap_free(struct dvm *vm, dvm_ref ref)
               o->data,
               vm->cur_method && vm->cur_method->cls ? vm->cur_method->cls->name : "?",
               vm->cur_method ? vm->cur_method->name : "?");
+#endif
    free(o->utf8);
    free(o->string_units);
    object_data_destroy(o);
@@ -753,8 +760,8 @@ struct gc_exec_entry {
 };
 struct gc_exec_frame {struct dvm *vm;struct frame *frame;struct gc_exec_frame *next;};
 struct gc_tstate_hold {
-   struct dvm *vm;uint64_t serial;dvm_ref refs[3];bool suspended;
-   struct gc_tstate_hold *next;
+   struct dvm *vm;uint64_t serial;dvm_ref refs[3];
+   struct gc_tstate_hold *next,**link;
 };
 static struct gc_exec_entry *gc_exec_entries;
 static struct gc_exec_frame *gc_exec_frames;
@@ -765,13 +772,25 @@ static pthread_once_t gc_tstate_once=PTHREAD_ONCE_INIT;
 static int gc_tstate_key_error;
 struct gc_exec_counts {size_t entries,typed_slots,frames,registers,results,tstates,refs;};
 static bool gc_execution_roots(struct dvm *,dvm_gc_visit_fn,void *,struct gc_exec_counts *);
+/* A thread keeps one native node until exit. Only suspended nodes and active
+ * stack saves are published. The backlink makes removal independent of the
+ * number of other sleeping threads. All list writes are under gc_tstate_lock. */
+static void gc_tstate_link_locked(struct gc_tstate_hold *r){
+   r->link=&gc_tstate_holds;
+   r->next=gc_tstate_holds;
+   if(r->next)r->next->link=&r->next;
+   gc_tstate_holds=r;
+}
 static void gc_tstate_unlink_locked(struct gc_tstate_hold *r){
-   struct gc_tstate_hold **p=&gc_tstate_holds;while(*p&&*p!=r)p=&(*p)->next;
-   if(*p)*p=r->next;r->next=NULL;r->vm=NULL;
+   if(!r->link)return;
+   *r->link=r->next;
+   if(r->next)r->next->link=r->link;
+   *r=(struct gc_tstate_hold){0};
 }
 static void gc_tstate_destructor(void *data){
    struct gc_tstate_hold *r=data;if(!r)return;
-   pthread_mutex_lock(&gc_tstate_lock);gc_tstate_unlink_locked(r);pthread_mutex_unlock(&gc_tstate_lock);free(r);
+   pthread_mutex_lock(&gc_tstate_lock);gc_tstate_unlink_locked(r);pthread_mutex_unlock(&gc_tstate_lock);
+   vm_gc_scratch_free(r);
 }
 static void gc_tstate_key_init(void){gc_tstate_key_error=pthread_key_create(&gc_tstate_key,gc_tstate_destructor);}
 static void gc_tstate_copy(struct gc_tstate_hold *r,struct dvm *vm,const struct dvm_tstate *t){
@@ -779,30 +798,40 @@ static void gc_tstate_copy(struct gc_tstate_hold *r,struct dvm *vm,const struct 
 }
 static void gc_tstate_local_enter(struct gc_tstate_hold *r,struct dvm *vm,const struct dvm_tstate *t){
    memset(r,0,sizeof *r);gc_tstate_copy(r,vm,t);
-   pthread_mutex_lock(&gc_tstate_lock);r->next=gc_tstate_holds;gc_tstate_holds=r;pthread_mutex_unlock(&gc_tstate_lock);
+   pthread_mutex_lock(&gc_tstate_lock);gc_tstate_link_locked(r);pthread_mutex_unlock(&gc_tstate_lock);
 }
 static void gc_tstate_local_leave(struct gc_tstate_hold *r){
    pthread_mutex_lock(&gc_tstate_lock);gc_tstate_unlink_locked(r);pthread_mutex_unlock(&gc_tstate_lock);
 }
-static bool gc_tstate_resume(void){
-   pthread_once(&gc_tstate_once,gc_tstate_key_init);if(gc_tstate_key_error)return false;
-   struct gc_tstate_hold *r=pthread_getspecific(gc_tstate_key);if(!r)return true;
-   int error=pthread_setspecific(gc_tstate_key,NULL);
-   if(error){pthread_mutex_lock(&gc_tstate_lock);if(r->vm)r->vm->gc_execution_incomplete=true;pthread_mutex_unlock(&gc_tstate_lock);fprintf(stderr,"GC_ROOT_FAILURE provider=suspended_tstate reason=pthread_setspecific_clear error=%d vm_serial=%llu\n",error,(unsigned long long)r->serial);return false;}
-   gc_tstate_destructor(r);return true;
+static void gc_tstate_resume(void){
+   pthread_once(&gc_tstate_once,gc_tstate_key_init);
+   if(gc_tstate_key_error)return;
+   struct gc_tstate_hold *r=pthread_getspecific(gc_tstate_key);
+   if(r)gc_tstate_local_leave(r);
 }
 static void gc_tstate_suspend(struct dvm *vm,const struct dvm_tstate *t){
-   if(!gc_tstate_resume()){vm->gc_execution_incomplete=true;fprintf(stderr,"GC_ROOT_FAILURE provider=suspended_tstate reason=key_resume error=%d vm_serial=%llu\n",gc_tstate_key_error,(unsigned long long)vm->serial);return;}
-   struct gc_tstate_hold *r=calloc(1,sizeof *r);if(!r){vm->gc_execution_incomplete=true;fprintf(stderr,"GC_ROOT_FAILURE provider=suspended_tstate reason=native_allocation bytes=%zu vm_serial=%llu\n",sizeof *r,(unsigned long long)vm->serial);return;}
-   gc_tstate_copy(r,vm,t);r->suspended=true;
-   int key_error=pthread_setspecific(gc_tstate_key,r);
-   if(key_error){free(r);vm->gc_execution_incomplete=true;fprintf(stderr,"GC_ROOT_FAILURE provider=suspended_tstate reason=pthread_setspecific error=%d vm_serial=%llu\n",key_error,(unsigned long long)vm->serial);return;}
-   pthread_mutex_lock(&gc_tstate_lock);r->next=gc_tstate_holds;gc_tstate_holds=r;pthread_mutex_unlock(&gc_tstate_lock);
+   pthread_once(&gc_tstate_once,gc_tstate_key_init);
+   if(gc_tstate_key_error){vm->gc_execution_incomplete=true;fprintf(stderr,"GC_ROOT_FAILURE provider=suspended_tstate reason=key_init error=%d vm_serial=%llu\n",gc_tstate_key_error,(unsigned long long)vm->serial);return;}
+   struct gc_tstate_hold *r=pthread_getspecific(gc_tstate_key);
+   if(!r){
+      /* The pthread may outlive this VM and its arena. */
+      r=vm_gc_scratch_alloc(sizeof *r);
+      if(!r){vm->gc_execution_incomplete=true;fprintf(stderr,"GC_ROOT_FAILURE provider=suspended_tstate reason=native_allocation bytes=%zu vm_serial=%llu\n",sizeof *r,(unsigned long long)vm->serial);return;}
+      *r=(struct gc_tstate_hold){0};
+      int error=pthread_setspecific(gc_tstate_key,r);
+      if(error){vm_gc_scratch_free(r);vm->gc_execution_incomplete=true;fprintf(stderr,"GC_ROOT_FAILURE provider=suspended_tstate reason=pthread_setspecific error=%d vm_serial=%llu\n",error,(unsigned long long)vm->serial);return;}
+   }
+   pthread_mutex_lock(&gc_tstate_lock);
+   gc_tstate_copy(r,vm,t);
+   if(!r->link)gc_tstate_link_locked(r);
+   pthread_mutex_unlock(&gc_tstate_lock);
 }
 static void gc_execution_vm_end(struct dvm *vm){
    pthread_mutex_lock(&gc_tstate_lock);
-   struct gc_tstate_hold **p=&gc_tstate_holds;
-   while(*p){struct gc_tstate_hold *r=*p;if(r->vm==vm){*p=r->next;r->next=NULL;r->vm=NULL;memset(r->refs,0,sizeof r->refs);}else p=&r->next;}
+   for(struct gc_tstate_hold *r=gc_tstate_holds,*next;r;r=next){
+      next=r->next;
+      if(r->vm==vm)gc_tstate_unlink_locked(r);
+   }
    pthread_mutex_unlock(&gc_tstate_lock);
 }
 
@@ -932,20 +961,9 @@ static void class_registry_leave(void)
    pthread_mutex_unlock(&class_registry_lock);
 }
 
-/* --- class-name write guard (diagnostic) --------------------------------
- *
- * 72ca captured the first-class corruption scene: java/lang/ClassCastException's
- * name buffer held cd 0c 00 00 01 00 00 00 ('g/ClassCastException' survives
- * from offset 8), owned=1 (same VM), caller DiskLogAdapter initialValue.  An
- * 8-byte field/union write is the shape that fits.  Every field write path
- * already checks slot < islots, so the guard records each class name
- * allocation and checks the destination address of every instance/static
- * field write against those ranges; a hit prints the exact field, value,
- * caller and destination instead of silently corrupting the name.
- *
- * Ranges are kept sorted by address and probed with a binary search, so the
- * cost on a field write is a handful of comparisons.  The table and the
- * guard are diagnostics; they are never used to alter behavior. */
+#ifdef BANDORI_DIAGNOSTICS
+/* Check field writes against class name and descriptor allocations. The
+ * sorted ranges are diagnostic only and never influence field stores. */
 struct name_range { char *base; size_t len; struct dvm *vm; uint64_t serial; bool is_desc; };
 static struct name_range g_name_ranges[20000];
 static size_t g_name_range_count;
@@ -1032,6 +1050,17 @@ static void name_guard_report(const char *site, struct dvm *vm,
            vm->cur_method && vm->cur_method->cls ? vm->cur_method->cls->name : "?",
            vm->cur_method ? vm->cur_method->name : "?");
 }
+#else
+static inline void name_range_add(struct dvm *vm, char *base, size_t len, bool is_desc)
+{
+   (void)vm; (void)base; (void)len; (void)is_desc;
+}
+bool dvm__name_range_hit(struct dvm *vm, const void *p, size_t n)
+{
+   (void)vm; (void)p; (void)n;
+   return false;
+}
+#endif
 
 /* --- class name/desc write-protect trap (diagnostic) --------------------
  *
@@ -3169,19 +3198,20 @@ bool dvm__set_field_from(struct dvm *vm, dvm_ref obj, struct dvm_class *owner,
    struct gc_operation operation __attribute__((cleanup(gc_operation_end)));
    if(!gc_operation_begin(vm,&operation))return false;
    if(leak_scope_current&&(type&&(type[0]=='L'||type[0]=='['))&&leak_scope_mentions(vm,val.l,NULL,0))leak_scope_cancel(vm,LEAK_STORE);
-   const dvm_ref gc5_ref_o=obj;
-   if(!gc_operation_admit(vm,gc5_ref_o))return false;
-   if (!dvm__obj(vm,gc5_ref_o) || !dvm__obj(vm,gc5_ref_o)->cls) return false;
-   struct dvm_field *f = class_find_field(owner ? owner : dvm__obj(vm,gc5_ref_o)->cls, name, type, false);
-   if (!f || !dvm__obj(vm,gc5_ref_o)->slots || f->slot >= dvm__obj(vm,gc5_ref_o)->cls->islots) return false;
+   struct dvm_object *o;
+   if (!gc_operation_lookup(vm, obj, &o) || !o || !o->cls) return false;
+   struct dvm_field *f = class_find_field(owner ? owner : o->cls, name, type, false);
+   if (!f || !o->slots || f->slot >= o->cls->islots) return false;
+#ifdef BANDORI_DIAGNOSTICS
    {
       char *rb = NULL; size_t rl = 0; bool rd = false;
-      if (name_range_hit(vm, &dvm__obj(vm,gc5_ref_o)->slots[f->slot], sizeof(union dvm_value), &rb, &rl, &rd))
-         name_guard_report("set_field", vm, dvm__obj(vm,gc5_ref_o)->cls, f->name, f->slot, val,
-                           &dvm__obj(vm,gc5_ref_o)->slots[f->slot], rb, rl, rd);
+      if (name_range_hit(vm, &o->slots[f->slot], sizeof(union dvm_value), &rb, &rl, &rd))
+         name_guard_report("set_field", vm, o->cls, f->name, f->slot, val,
+                           &o->slots[f->slot], rb, rl, rd);
    }
-   if (f->kind == 'L') GC_STORE_REF(vm,&dvm__obj(vm,gc5_ref_o)->slots[f->slot].l,val.l,"runtime_set_field");
-   else dvm__obj(vm,gc5_ref_o)->slots[f->slot] = val;
+#endif
+   if (f->kind == 'L') GC_STORE_REF(vm,&o->slots[f->slot].l,val.l,"runtime_set_field");
+   else o->slots[f->slot] = val;
    return true;
 }
 
@@ -3214,12 +3244,14 @@ bool dvm_set_static(struct dvm *vm, struct dvm_class *cls, const char *name,
    if(leak_scope_current&&(type&&(type[0]=='L'||type[0]=='['))&&leak_scope_mentions(vm,val.l,NULL,0))leak_scope_cancel(vm,LEAK_STORE);
    struct dvm_field *f = class_find_field(cls, name, type, true);
    if (!f || !f->cls->sslots || f->slot >= f->cls->nsslots) return false;
+#ifdef BANDORI_DIAGNOSTICS
    {
       char *rb = NULL; size_t rl = 0; bool rd = false;
       if (name_range_hit(vm, &f->cls->sslots[f->slot], sizeof(union dvm_value), &rb, &rl, &rd))
          name_guard_report("set_static", vm, f->cls, f->name, f->slot, val,
                            &f->cls->sslots[f->slot], rb, rl, rd);
    }
+#endif
    if (f->kind == 'L') GC_STORE_REF(vm,&f->cls->sslots[f->slot].l,val.l,"runtime_set_static");
    else f->cls->sslots[f->slot] = val;
    return true;
@@ -4018,7 +4050,7 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
          goto exception;
       }
       if((vm->steps&4095u)==0)gc_fast_debug_poll(vm);
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(BANDORI_DIAGNOSTICS)
       json_hot_tick(vm,m);
 #endif
       ++vm->steps;
@@ -4076,7 +4108,7 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
        * interval. */
       if ((vm->steps & (DVM_AEL_YIELD_STEPS - 1)) == 0) arm_lock_yield();
       if (vm->step_limit && ++vm->call_steps > vm->step_limit) {
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(BANDORI_DIAGNOSTICS)
          json_hot_report(0,NULL);
          task_profile_report(vm,"step_limit");
 #endif
@@ -4116,7 +4148,7 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
       }
 
       uint32_t pc = fr->pc;
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(BANDORI_DIAGNOSTICS)
       task_profile_tick(vm,m);
 #endif
       uint16_t u0 = insns[pc];
@@ -4297,8 +4329,8 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
          struct gc_operation gc6_opcode __attribute__((cleanup(gc_operation_end)));
          if(!gc_operation_begin(vm,&gc6_opcode))goto exception;
          const dvm_ref gc6_opcode_ref=r[AA(u0)];
-         if(!gc_operation_admit(vm,gc6_opcode_ref))goto exception;
-         struct dvm_object *o = dvm__obj(vm,gc6_opcode_ref);
+         struct dvm_object *o;
+         if(!gc_operation_lookup(vm,gc6_opcode_ref,&o))goto exception;
          if (o && t && !class_assignable(vm, o->cls, t)) {
             fprintf(stderr, "[dvm] check-cast at %s.%s%s pc=%u: %s to %s\n",
                     m->cls->name, m->name, m->sig ? m->sig : "",
@@ -4320,8 +4352,8 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
          struct gc_operation gc6_opcode __attribute__((cleanup(gc_operation_end)));
          if(!gc_operation_begin(vm,&gc6_opcode))goto exception;
          const dvm_ref gc6_opcode_ref=r[B4(u0)];
-         if(!gc_operation_admit(vm,gc6_opcode_ref))goto exception;
-         struct dvm_object *o = dvm__obj(vm,gc6_opcode_ref);
+         struct dvm_object *o;
+         if(!gc_operation_lookup(vm,gc6_opcode_ref,&o))goto exception;
          r[A4(u0)] = (o && t && class_assignable(vm, o->cls, t)) ? 1u : 0u;
          fr->pc += 2;
          break;
@@ -4616,8 +4648,8 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
          struct gc_operation gc6_opcode __attribute__((cleanup(gc_operation_end)));
          if(!gc_operation_begin(vm,&gc6_opcode))goto exception;
          const dvm_ref gc6_opcode_ref=r[bc & 0xff];
-         if(!gc_operation_admit(vm,gc6_opcode_ref))goto exception;
-         struct dvm_object *a = dvm__obj(vm,gc6_opcode_ref);
+         struct dvm_object *a;
+         if(!gc_operation_lookup(vm,gc6_opcode_ref,&a))goto exception;
          uint32_t idx = r[bc >> 8];
          if (!array_check(vm, a, idx)) goto exception;
          switch (op) {
@@ -4726,10 +4758,12 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
             goto exception;
          }
          if (f && o->slots && f->slot < (o->cls ? o->cls->islots : 0)) {
+#ifdef BANDORI_DIAGNOSTICS
             char *rb = NULL; size_t rl = 0; bool rd = false;
             if (name_range_hit(vm, &o->slots[f->slot], sizeof(union dvm_value), &rb, &rl, &rd))
                name_guard_report("iput", vm, o->cls, fn, f->slot, v,
                                  &o->slots[f->slot], rb, rl, rd);
+#endif
             if (f->kind == 'L') GC_STORE_REF(vm,&o->slots[f->slot].l,v.l,"iput-object");
             else o->slots[f->slot] = v;
          }
@@ -4765,10 +4799,12 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
                if (gc_external_static(vm,fc->name,fn,ft,&host) && host.l) {
                   v = host;
                   if (f->cls->sslots && f->slot < f->cls->nsslots) {
+#ifdef BANDORI_DIAGNOSTICS
                      char *rb = NULL; size_t rl = 0; bool rd = false;
                      if (name_range_hit(vm, &f->cls->sslots[f->slot], sizeof(union dvm_value), &rb, &rl, &rd))
                         name_guard_report("sget_host_backfill", vm, f->cls, fn, f->slot, v,
                                           &f->cls->sslots[f->slot], rb, rl, rd);
+#endif
                      GC_STORE_REF(vm,&f->cls->sslots[f->slot].l,v.l,"external_static_backfill");
                   }
                }
@@ -4806,10 +4842,12 @@ static bool execute(struct dvm *vm, struct frame *fr, union dvm_value *out)
          if (f) {
             if (!dvm_init_class(vm, f->cls)) goto exception;
             if (f->cls->sslots && f->slot < f->cls->nsslots) {
+#ifdef BANDORI_DIAGNOSTICS
                char *rb = NULL; size_t rl = 0; bool rd = false;
                if (name_range_hit(vm, &f->cls->sslots[f->slot], sizeof(union dvm_value), &rb, &rl, &rd))
                   name_guard_report("sput", vm, f->cls, fn, f->slot, v,
                                     &f->cls->sslots[f->slot], rb, rl, rd);
+#endif
                if (f->kind == 'L') GC_STORE_REF(vm,&f->cls->sslots[f->slot].l,v.l,"sput-object");
                else f->cls->sslots[f->slot] = v;
             }
@@ -5279,7 +5317,7 @@ exception:
          }
          if (find_handler(vm, m, fr->pc, eo ? eo->cls : NULL, &handler) == 0) {
             if(task6j_diagnostic_catch)task6j_diagnostic_catch(vm,m,fr->pc,handler);
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(BANDORI_DIAGNOSTICS)
             if(m->cls&&!strcmp(m->cls->name,"com/gsc/base/d")&&!strcmp(m->name,"h")){static unsigned caught_routes;if(caught_routes++<8){int saved=errno;FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");if(f){char desc[512];dvm_describe_exception(vm,vm->exception,desc,sizeof desc);dprintf(fileno(f),"SDK_NOTIFY_ROUTE_CAUGHT pc=%u handler=%u detail=%s\n",fr->pc,handler,desc);for(int i=0;i<vm->nexc_trace&&i<8;i++){struct dvm_method *em=vm->exc_trace[i];dprintf(fileno(f),"SDK_NOTIFY_ROUTE_FRAME index=%d class=%s method=%s sig=%s\n",i,em&&em->cls?em->cls->name:"?",em?em->name:"?",em&&em->sig?em->sig:"?");}fclose(f);}errno=saved;}}
 #endif
             /* Dalvik clears the pending exception when control reaches the
@@ -5731,7 +5769,7 @@ static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
    lifetime_call(vm,m);
    if(task6_trace_event){leak_observer_check(vm,LEAK_TASK_PRE,(uintptr_t)task6_trace_event,m,self,slots,nslots,(const void*)vm->hooks.call_external,NULL);task6_trace_event(vm,m,self,slots,nslots,NULL,1);}
    if(login_panel_before_call){leak_observer_check(vm,LEAK_PANEL_PRE,(uintptr_t)login_panel_before_call,m,self,slots,nslots,(const void*)vm->hooks.call_external,NULL);login_panel_before_call(vm,m,self,slots,nslots);}
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(BANDORI_DIAGNOSTICS)
    static unsigned sdk_notify_serial;
    static bool sdk_notify_login_started;
    unsigned sdk_notify_id=0;
@@ -5768,8 +5806,6 @@ static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
       if(f&&!strcmp(sdk_owner,"com/gsc/route_service/service/InitAgreementRouteService")&&!strcmp(sdk_method,"onFailure")&&nslots==2){const char *why=dvm_string_utf8(vm,slots[0]);dprintf(fileno(f),"SDK_NOTIFY_AGREEMENT_FAILURE code=%d message=%.512s\n",(int32_t)slots[1],why?why:"null");}
       if(f){dprintf(fileno(f),"SDK_NOTIFY id=%u stage=enter class=%s method=%s sig=%s self=%u java_thread=%u mono_ms=%llu exception=%u\n",sdk_notify_id,sdk_owner,sdk_method,m->sig?m->sig:"?",self,vm->cur_thread,(unsigned long long)dvm__now_ms(),vm->exception);fclose(f);}errno=saved;
    }
-#endif
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
    if(json_parse_id){json_hot_before=malloc(sizeof json_hot.entries);if(json_hot_before)memcpy(json_hot_before,json_hot.entries,sizeof json_hot.entries);}
 #endif
    /* Give real JSON setup/parsing a bounded independent operation slice.
@@ -5781,11 +5817,13 @@ static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
    for(const struct dvm_call_frame *f=vm->invoke_frame;json_slice_kind&&f;f=f->previous)
       if(json_method_slice_kind(f->method)==json_slice_kind){json_slice_shared=true;break;}
    bool parser_slice=json_slice_kind&&!json_slice_shared&&parser_outer_limit;
-   const char *json_slice_label=json_slice_kind==1?"ctor":"parse";
    if(parser_slice)vm->step_limit=parser_outer_steps>UINT64_MAX-200000?UINT64_MAX:parser_outer_steps+200000;
+#ifdef BANDORI_DIAGNOSTICS
+   const char *json_slice_label=json_slice_kind==1?"ctor":"parse";
    if(parser_slice){int saved=errno;FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/json-method-slices.txt","a");if(f){dprintf(fileno(f),"JSON_METHOD_SLICE pid=%d stage=enter kind=%s method=%s sig=%s outer_steps=%llu outer_limit=%llu allowance=200000 thread=%u\n",getpid(),json_slice_label,m->name,m->sig,(unsigned long long)parser_outer_steps,(unsigned long long)parser_outer_limit,vm->cur_thread);fclose(f);}errno=saved;}
+#endif
    call_histogram(m);
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(BANDORI_DIAGNOSTICS)
    struct task_profile_frame profile_frame;
    task_profile_enter(vm,m,&profile_frame);
 #endif
@@ -5793,14 +5831,14 @@ static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
    struct dvm_method *caller = vm->cur_method;
    const uint32_t caller_pc = vm->cur_pc;
    vm->invoke_frame = &frame;
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(BANDORI_DIAGNOSTICS)
    bool profile_response=m->cls&&!strcmp(m->cls->name,"okhttp3/ResponseBody")&&!strcmp(m->name,"string")&&!strcmp(m->sig,"()Ljava/lang/String;");
    if(profile_response)task_profile_report(vm,"response_body_string_enter");
 #endif
    extern bool string_runtime_okio_buffer(struct dvm *,dvm_ref,const char *,const char *,const uint32_t *,int,union dvm_value *);
    extern bool string_runtime_okio_read_buffer(struct dvm *,dvm_ref,const char *,const char *,const uint32_t *,int,union dvm_value *);
    extern bool string_runtime_response_read(struct dvm *,const char *,dvm_ref,const char *,const char *,const uint32_t *,int,union dvm_value *);
-   struct dvm_gc_native_scope fast_scope={0};
+   struct dvm_gc_native_scope fast_scope;
    bool possible_fast=m->cls&&(!strcmp(m->cls->name,"okio/Buffer")||
       !strcmp(m->cls->name,"okio/RealBufferedSource")||!strcmp(m->cls->name,"okhttp3/ResponseBody")||
       !strcmp(m->cls->name,"okhttp3/HttpUrl")||!strcmp(m->cls->name,"okhttp3/Headers")||
@@ -5808,9 +5846,13 @@ static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
    bool fast_scope_ok=!possible_fast||dvm_gc_native_enter(vm,&fast_scope,self,m->sig,slots,nslots);
    bool okio_read=fast_scope_ok&&m->cls&&!strcmp(m->cls->name,"okio/Buffer")&&string_runtime_okio_read_buffer(vm,self,m->name,m->sig,slots,nslots,out);
    bool response_read=fast_scope_ok&&!okio_read&&m->cls&&string_runtime_response_read(vm,m->cls->name,self,m->name,m->sig,slots,nslots,out);
+#ifdef BANDORI_DIAGNOSTICS
    if(okio_read||response_read){static _Thread_local unsigned read_logs;unsigned hit=++read_logs;if(hit<=96||hit%1024==0){int saved=errno;FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/okio-read-native.txt","a");if(f){dprintf(fileno(f),"OKIO_READ_NATIVE pid=%d thread=%u owner=%s method=%s%s calls=%u exception=%u call_steps=%llu\n",getpid(),vm->cur_thread,m->cls->name,m->name,m->sig,hit,vm->exception,(unsigned long long)vm->call_steps);fclose(f);}errno=saved;}}
+#endif
    bool okio_buffer=fast_scope_ok&&m->cls&&!strcmp(m->cls->name,"okio/Buffer")&&string_runtime_okio_buffer(vm,self,m->name,m->sig,slots,nslots,out);
+#ifdef BANDORI_DIAGNOSTICS
    if(okio_buffer){static struct {const struct dvm_method *method;unsigned hits;} counters[16];unsigned i;for(i=0;i<16;i++)if(!counters[i].method||counters[i].method==m)break;if(i<16){counters[i].method=m;unsigned hit=++counters[i].hits;if(hit<=4||hit%1024==0){FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/okio-native.txt","a");if(f){fprintf(f,"OKIO_NATIVE pid=%d method=%s%s count=%u self=%u thread=%u exception=%u steps=%llu\n",getpid(),m->name,m->sig,hit,self,vm->cur_thread,vm->exception,(unsigned long long)vm->call_steps);fclose(f);}}}}
+#endif
    extern bool string_runtime_okio_utf8(struct dvm *,dvm_ref,const uint32_t *,int,union dvm_value *);
    extern bool string_runtime_okio_byte(struct dvm *,dvm_ref,const uint32_t *,int,union dvm_value *);
    bool okio_byte=fast_scope_ok&&m->cls&&!strcmp(m->cls->name,"okio/Buffer")&&!strcmp(m->name,"writeByte")&&!strcmp(m->sig,"(I)Lokio/Buffer;")&&string_runtime_okio_byte(vm,self,slots,nslots,out);
@@ -5824,9 +5866,9 @@ static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
    bool json_nonwhite=fast_scope_ok&&m->cls&&!strcmp(m->cls->name,"copy/google/json/stream/JsonReader")&&nslots==1&&!strcmp(m->name,"nextNonWhitespace")&&!strcmp(m->sig,"(Z)I")&&string_runtime_json_nonwhite(vm,self,out);
    bool json_structure=fast_scope_ok&&m->cls&&!strcmp(m->cls->name,"copy/google/json/stream/JsonReader")&&nslots==0&&!strcmp(m->name,"doPeek")&&!strcmp(m->sig,"()I")&&string_runtime_json_structure(vm,self,out);
    bool handled=okio_read||response_read||okio_buffer||okio_byte||okio_utf8||url_ascii||header_ascii||header_absent||json_core||json_quoted||json_nonwhite||json_structure;
-   dvm_gc_native_leave_result(&fast_scope,m->sig,handled&&out?out->l:0);
+   if(possible_fast)dvm_gc_native_leave_result(&fast_scope,m->sig,handled&&out?out->l:0);
    bool ok = fast_scope_ok && (handled?!vm->exception:invoke_body(vm, m, self, slots, nslots, out));
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(BANDORI_DIAGNOSTICS)
    if(json_parse_id){json_hot_report(json_parse_id,json_hot_before);free(json_hot_before);}
    if(json_parse_id){int saved=errno;FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");if(f){char detail[512]={0};if(vm->exception)dvm_describe_exception(vm,vm->exception,detail,sizeof detail);dprintf(fileno(f),"SDK_NOTIFY_JSON id=%u stage=exit ok=%d steps=%llu delta=%llu thread=%u exception=%.512s\n",json_parse_id,ok,(unsigned long long)vm->call_steps,(unsigned long long)(vm->call_steps-json_parse_start),vm->cur_thread,detail);fclose(f);}errno=saved;}
    {static unsigned http_logged;bool response=sdk_owner&&sdk_method&&!strcmp(sdk_owner,"okhttp3/Response$Builder")&&!strcmp(sdk_method,"build");bool body=sdk_owner&&sdk_method&&!strcmp(sdk_owner,"okhttp3/ResponseBody")&&!strcmp(sdk_method,"string");if(ok&&!vm->exception&&(response||body)&&http_logged++<32){int saved=errno;FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");if(f){if(response){union dvm_value code={0},request={0},url={0},text={0};dvm_get_field(vm,out->l,"code","I",&code);dvm_get_field(vm,out->l,"request","Lokhttp3/Request;",&request);if(request.l)dvm_get_field(vm,request.l,"url","Lokhttp3/HttpUrl;",&url);if(url.l)dvm_get_field(vm,url.l,"url","Ljava/lang/String;",&text);const char *address=dvm_string_utf8(vm,text.l);dprintf(fileno(f),"NET_JAVA_HTTP status=%d response=%u url_length=%zu thread=%u\n",code.i,out->l,address?strlen(address):0,vm->cur_thread);}else{const char *text=dvm_string_utf8(vm,out->l);dprintf(fileno(f),"NET_JAVA_HTTP_BODY ref=%u bytes=%zu text=<redacted> thread=%u\n",self,(size_t)dvm_string_utf8_length(vm,out->l),vm->cur_thread);}fclose(f);}errno=saved;}}
@@ -5847,8 +5889,14 @@ static bool invoke(struct dvm *vm, struct dvm_method *m, dvm_ref self,
    /* Recheck post identity and exact shape; pre success grants no exemption. */
    if(task6_trace_event){leak_observer_check(vm,LEAK_TASK_POST,(uintptr_t)task6_trace_event,m,self,slots,nslots,(const void*)vm->hooks.call_external,NULL);task6_trace_event(vm,m,self,slots,nslots,out,ok?0:-1);}
    if(login_panel_trace){leak_observer_check(vm,LEAK_PANEL_POST,(uintptr_t)login_panel_trace,m,self,slots,nslots,(const void*)vm->hooks.call_external,NULL);login_panel_trace(vm,m,self,slots,nslots,out,ok&&!vm->exception);}
-   if(parser_slice){int saved=errno;FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/json-method-slices.txt","a");if(f){dprintf(fileno(f),"JSON_METHOD_SLICE pid=%d stage=return kind=%s method=%s sig=%s used=%llu ok=%d exception=%u thread=%u\n",getpid(),json_slice_label,m->name,m->sig,(unsigned long long)(vm->call_steps-parser_outer_steps),ok,vm->exception,vm->cur_thread);fclose(f);}errno=saved;vm->call_steps=parser_outer_steps;vm->step_limit=parser_outer_limit;}
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+   if(parser_slice){
+#ifdef BANDORI_DIAGNOSTICS
+      int saved=errno;FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/json-method-slices.txt","a");if(f){dprintf(fileno(f),"JSON_METHOD_SLICE pid=%d stage=return kind=%s method=%s sig=%s used=%llu ok=%d exception=%u thread=%u\n",getpid(),json_slice_label,m->name,m->sig,(unsigned long long)(vm->call_steps-parser_outer_steps),ok,vm->exception,vm->cur_thread);fclose(f);}errno=saved;
+#endif
+      vm->call_steps=parser_outer_steps;
+      vm->step_limit=parser_outer_limit;
+   }
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(BANDORI_DIAGNOSTICS)
    task_profile_leave(vm,&profile_frame);
 #endif
    gc_exec_entry_leave(&entry);

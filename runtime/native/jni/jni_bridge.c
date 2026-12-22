@@ -47,7 +47,14 @@ bool reflection_runtime_method_object(struct dvm *, struct dvm_class *,
 #include <unistd.h>
 #include <sys/syscall.h>
 
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+/* UnityPlayer is also enabled for normal builds. Keep its JNI dispatch and
+ * lifecycle hooks independent of the optional sampling code. */
+#if defined(BANDORI_DIAGNOSTICS) || defined(LUNARIA_TASK8A) || \
+    defined(LUNARIA_TASK6K_OBSERVER) || defined(LUNARIA_TASK6F_PREFLIGHT)
+#define JNI_DIAGNOSTICS
+#endif
+
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(JNI_DIAGNOSTICS)
 /* Diagnostic only: no new declarations, dispatch, references or path rewrites. */
 static void probe_jni_lookup(const char *kind,const char *cls,const char *name,
                              const char *sig,int success,unsigned pending) {
@@ -64,6 +71,8 @@ static void probe_jni_lookup(const char *kind,const char *cls,const char *name,
                   kind,cls?cls:"?",name?name:"?",sig?sig:"?",success,pending);fclose(f);}
     errno=saved;
 }
+#else
+#define probe_jni_lookup(...) ((void)0)
 #endif
 
 #define JNI_BRIDGE_MAGIC       0x4a4e4942u /* 'JNIB' */
@@ -206,7 +215,9 @@ static bool bridge_attach_thread(struct jni_bridge *b, bool daemon,
 static bool bridge_detach_thread(struct jni_bridge *b);
 static struct jni_thread_env *thread_env_from_env(JNIEnv *env);
 static struct jni_thread_env *thread_ensure(struct jni_bridge *b);
+#ifdef JNI_DIAGNOSTICS
 static void memory_sample(struct jni_bridge *b);
+#endif
 static bool enter_slot_named(JNIEnv *env, struct jni_thread_env **out_t,
                        bool *out_owned,const char *caller);
 #define enter_slot(e,t,o) enter_slot_named(e,t,o,__func__)
@@ -612,22 +623,31 @@ static bool enter_slot_named(JNIEnv *env, struct jni_thread_env **out_t,
     struct jni_thread_env *t = thread_env_from_env(env);
     if (!t || !out_t || !out_owned) return false;
     if(leak_scope_current)leak_scope_jni(t->bridge->vm,caller);
+#ifdef JNI_DIAGNOSTICS
     perf_jni_enter(caller);
+#endif
     bool owned = false;
     if (!dvm_gil_held(t->bridge->vm)) {
+#ifdef JNI_DIAGNOSTICS
         extern void dvm_gil_jni_thread(void);
         dvm_gil_jni_thread();
         uint64_t perf_wait=perf_now();
+#endif
         dvm_gil_acquire(t->bridge->vm);
+#ifdef JNI_DIAGNOSTICS
         perf_gil_wait_done(perf_wait);
+#endif
         owned = true;
     }
     *out_t = t;
     *out_owned = owned;
+#ifdef JNI_DIAGNOSTICS
     memory_sample(t->bridge);
+#endif
     return true;
 }
 
+#ifdef JNI_DIAGNOSTICS
 /* Observe only while holding the GIL and a live bridge. No guest calls, roots,
  * allocation, collection or budget changes. T0 is the first JNI entry. */
 static void memory_sample(struct jni_bridge *b){
@@ -674,18 +694,21 @@ static void memory_sample(struct jni_bridge *b){
  f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");if(f){fprintf(f,"ENGINE_LOG_VM_MEMORY pid=%d elapsed_ms=%llu objects=%u arena=%zu denied=%zu jni_refs=%u collection_core_bytes=%zu classes_overflow=%u gc_count=0\n",getpid(),(unsigned long long)(now-start),objects,vm_arena_used(),vm_arena_denied(),b->handles.live_count,collections_storage_bytes(v),overflow);for(unsigned k=0;k<10&&k<classes;k++){unsigned best=k;for(unsigned j=k+1;j<classes;j++)if(top[j].count>top[best].count)best=j;if(best!=k){struct dvm_class *c=top[k].cls;uint32_t n=top[k].count;top[k]=top[best];top[best].cls=c;top[best].count=n;}fprintf(f,"ENGINE_LOG_VM_MEMORY_TOP pid=%d elapsed_ms=%llu rank=%u class=%s count=%u\n",getpid(),(unsigned long long)(now-start),k+1,top[k].cls?top[k].cls->name:"?",top[k].count);}fclose(f);}
  sample++;errno=saved_errno;
 }
+#endif
 
 static void leave_slot(struct jni_thread_env *t, bool owned)
 {
     if (owned && t && t->bridge) dvm_gil_release(t->bridge->vm);
+#ifdef JNI_DIAGNOSTICS
     perf_jni_leave();
+#endif
 }
 
 static void probe_array_event(const char *operation, char kind, jobject token,
                               const void *data, size_t length,
                               unsigned pending, int frame_depth)
 {
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(JNI_DIAGNOSTICS)
     static atomic_uint count;
     if (kind != 'B' || atomic_fetch_add(&count, 1) >= 256) return;
     int saved_errno = errno;
@@ -2369,7 +2392,7 @@ static void JNICALL bridge_FatalError(JNIEnv *env, const char *msg)
 static jboolean JNICALL bridge_ExceptionCheck(JNIEnv *env)
 {
     struct jni_thread_env *t = thread_env_from_env(env);
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(JNI_DIAGNOSTICS)
     static _Thread_local unsigned last_observed_pending;
     static atomic_uint pending_check_count;
     if (t && t->pending &&
@@ -3675,8 +3698,8 @@ static bool convert_return_value(struct jni_thread_env *t, jni_kind want,
     return true;
 }
 
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(JNI_DIAGNOSTICS)
 static void touch_jni_trace(struct jni_thread_env *t,jmethodID mid,const char *stage,int result){
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
     if(!t)return;
     jni_method_id_slot *slot=method_id_slot(t->bridge,mid);
     struct dvm_method *m=slot?slot->method:NULL;
@@ -3686,10 +3709,10 @@ static void touch_jni_trace(struct jni_thread_env *t,jmethodID mid,const char *s
     if(atomic_fetch_add(&count,1)>=256)return;
     int saved=errno;FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");
     if(f){fprintf(f,"TOUCH_JNI stage=%s class=%s name=%s sig=%s pending=%u vm_exception=%u result=%d pthread=%llu\n",stage,m->cls?m->cls->name:"?",m->name,m->sig?m->sig:"?",(unsigned)t->pending,dvm_exception(t->bridge->vm),result,(unsigned long long)(uintptr_t)pthread_self());fclose(f);}errno=saved;
-#else
-    (void)t;(void)mid;(void)stage;(void)result;
-#endif
 }
+#else
+#define touch_jni_trace(...) ((void)0)
+#endif
 static jvalue invoke_common(struct jni_thread_env *t, jobject obj,
                             jclass clazz, jmethodID mid,
                             const struct jni_call_source *src,
@@ -3717,7 +3740,6 @@ static jvalue invoke_common(struct jni_thread_env *t, jobject obj,
         return result;
     }
     jni_sig_info info;
-    memset(&info, 0, sizeof(info));
     if (!jni_sig_parse(m->sig, &info) ||
         info.nargs > JNI_MAX_SIG_ARGS) {
         bridge_set_pending_new(t->bridge, "java/lang/NoSuchMethodError",
@@ -3912,7 +3934,6 @@ static jobject construct_common(struct jni_thread_env *t, jclass clazz,
         return NULL;
     }
     jni_sig_info info;
-    memset(&info, 0, sizeof(info));
     if (!jni_sig_parse(m->sig, &info) || info.ret != JNI_KIND_VOID ||
         info.nargs > JNI_MAX_SIG_ARGS) {
         bridge_set_pending_new(t->bridge, "java/lang/NoSuchMethodError",
@@ -5548,7 +5569,7 @@ bool jni_bridge_call_native(void *user, struct dvm *vm,
 #ifdef LUNARIA_TASK8A
     unity_player_probe_native_phase(class_name,method,3);
 #endif
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && (defined(BANDORI_DIAGNOSTICS) || defined(LUNARIA_TASK6F_PREFLIGHT) || defined(LUNARIA_TASK6K_OBSERVER))
     if(!t->pending&&!strcmp(class_name,"com/unity3d/player/UnityPlayer")&&!strcmp(method,"nativeRender")){
         extern void unity_player_probe_observe_title_state(void);
         extern void dvm_gil_deep_host(struct dvm *,const char *,int);

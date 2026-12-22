@@ -8,7 +8,13 @@
  * loans remain strong/pinned roots. The candidate portable ARM lock is a stub,
  * so it is deliberately NOT used as a safepoint proof. */
 struct gc_stw_thread {struct dvm *vm;uint64_t serial;pthread_t thread;long tid;
- unsigned state;uint64_t last_ns,ack;char where[384];struct gc_stw_thread *next;};
+ unsigned state;uint64_t last_ns,ack;
+#ifdef BANDORI_DIAGNOSTICS
+ char where[384];
+#else
+ uint32_t last_pc;
+#endif
+ struct gc_stw_thread *next;};
 enum {GC_STW_WAITING=1,GC_STW_ACTIVE=2,GC_STW_PARKED=3};
 static pthread_mutex_t gc_stw_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gc_stw_changed=PTHREAD_COND_INITIALIZER;
@@ -48,13 +54,19 @@ static void gc_stw_thread_acquired(struct dvm *vm){
 static void gc_stw_thread_parked(struct dvm *vm){
  struct gc_stw_thread *r=gc_stw_register(vm);if(!r)return;
  pthread_mutex_lock(&gc_stw_lock);
+#ifdef BANDORI_DIAGNOSTICS
  size_t at=0;r->where[0]=0;
  for(int i=vm->ncallstack-1;i>=0&&at+2<sizeof r->where;i--){struct dvm_method *m=vm->callstack[i];if(!m)continue;
   int n=snprintf(r->where+at,sizeof r->where-at,"%s%s.%s",at?" <- ":"",m->cls?m->cls->name:"?",m->name?m->name:"?");
   if(n<0)break;if((size_t)n>=sizeof r->where-at){at=sizeof r->where-1;break;}at+=(size_t)n;
  }
  if(!at)snprintf(r->where,sizeof r->where,"outside_vm/published_tstate pc=%u",vm->cur_pc);
- r->state=GC_STW_PARKED;r->last_ns=gc_fast_ns();pthread_cond_broadcast(&gc_stw_changed);pthread_mutex_unlock(&gc_stw_lock);
+#else
+ r->last_pc=vm->cur_pc;
+#endif
+ r->state=GC_STW_PARKED;r->last_ns=gc_fast_ns();
+ if(gc_stw_requested)pthread_cond_broadcast(&gc_stw_changed);
+ pthread_mutex_unlock(&gc_stw_lock);
 }
 static bool gc_stw_begin(struct dvm *vm,struct gc_stw_receipt *out){
  memset(out,0,sizeof *out);out->coordinator=(long)syscall(SYS_gettid);
@@ -68,7 +80,12 @@ static bool gc_stw_begin(struct dvm *vm,struct gc_stw_receipt *out){
    if(out->total==GC_STW_MAX_THREADS){out->failure="thread_registry_capacity";break;}
    bool ack=r->state!=GC_STW_ACTIVE||pthread_equal(r->thread,pthread_self());
    if(ack){r->ack=out->epoch;out->arrived++;}
-   struct gc_stw_row *row=&out->rows[out->total++];*row=(struct gc_stw_row){.tid=r->tid,.state=r->state,.acknowledged=ack,.last_ns=r->last_ns};memcpy(row->where,r->where,sizeof row->where);
+   struct gc_stw_row *row=&out->rows[out->total++];*row=(struct gc_stw_row){.tid=r->tid,.state=r->state,.acknowledged=ack,.last_ns=r->last_ns};
+#ifdef BANDORI_DIAGNOSTICS
+   memcpy(row->where,r->where,sizeof row->where);
+#else
+   snprintf(row->where,sizeof row->where,"last_parked_pc=%u",r->last_pc);
+#endif
   }
   if(gc_stw_registry_failed){out->failure="thread_registry_incomplete";break;}
   if(out->failure)break;

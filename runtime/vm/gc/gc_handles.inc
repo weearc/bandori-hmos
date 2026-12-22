@@ -378,17 +378,27 @@ bool dvm_gc_payload_scope_active(struct dvm *vm){
  struct dvm_gc_native_scope *q=gc_current_scope;
  return gc_contract_access(vm)&&q&&q->vm==vm&&q->active&&!q->failed&&q->guest_depth==gc_guest_execution_depth;
 }
-bool dvm_gc_require_payload_borrow(struct dvm *vm,uint32_t ref){
+bool dvm_gc_borrow_object(struct dvm *vm,uint32_t ref,struct dvm_object **out){
+ if(out)*out=NULL;
  if(!gc_contract_access(vm))return dvm_gc_contract_fail(vm,GC_CONTRACT_NON_GIL);
  struct dvm_gc_native_scope *q=gc_current_scope;
  if(!q||q->vm!=vm||!q->active||q->failed)return dvm_gc_contract_fail(vm,GC_CONTRACT_MISSING_SCOPE);
  if(q->guest_depth!=gc_guest_execution_depth)return dvm_gc_contract_fail(vm,GC_CONTRACT_SCOPE_DEPTH);
  struct dvm_object *o=dvm__obj(vm,ref);if(!o)return false;
- for(uint32_t i=0;i<q->count;i++)if(gen_slot(q->refs[i].ref)==ref){
+ /* In a matching active scope dvm__obj already validated the stored ticket
+  * and identity or captured a new borrow. Visitors suppress auto-borrow and
+  * must independently prove an existing entry. */
+ if(vm->gc&&vm->gc->visiting){
+  uint32_t i=0;while(i<q->count&&gen_slot(q->refs[i].ref)!=ref)i++;
+  if(i==q->count)return dvm_gc_contract_fail(vm,GC_CONTRACT_MISSING_SCOPE);
   o=gc_scope_resolve(vm,q,&q->refs[i],GC_SCOPE_BORROW);if(!o)return false;
-  return o->gc_body_borrows&&o->gc_payload_borrows?true:dvm_gc_contract_fail(vm,GC_CONTRACT_BORROW_UNDERFLOW);
  }
- return dvm_gc_contract_fail(vm,GC_CONTRACT_MISSING_SCOPE);
+ if(!o->gc_body_borrows||!o->gc_payload_borrows)return dvm_gc_contract_fail(vm,GC_CONTRACT_BORROW_UNDERFLOW);
+ if(out)*out=o;
+ return true;
+}
+bool dvm_gc_require_payload_borrow(struct dvm *vm,uint32_t ref){
+ return dvm_gc_borrow_object(vm,ref,NULL);
 }
 void dvm_gc_native_leave(struct dvm_gc_native_scope *q)
 {

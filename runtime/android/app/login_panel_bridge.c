@@ -260,6 +260,7 @@ void login_panel_poll(struct dvm *v,dvm_ref caller){
  }
  android_web_poll(v);
  webview_panel_poll(v);
+#ifdef BANDORI_DIAGNOSTICS
  static struct dvm *mem_vm;static uint64_t mem_last;
  uint64_t mem_now=monotonic_ms();
  /* Optional removal of the diagnostic O(objects * classes) census, not of
@@ -284,11 +285,13 @@ void login_panel_poll(struct dvm *v,dvm_ref caller){
   }
   dvm_gil_deep_host(v,"login_panel_heap_census",0);
  }
+#endif
  pthread_mutex_lock(&panel_lock);int deliver=live==v&&captcha_pending;char payload[8193],method[32];dvm_ref target=captcha_interface;if(deliver){strcpy(payload,captcha_payload);strcpy(method,captcha_method);wipe(captcha_payload,sizeof captcha_payload);captcha_pending=0;}pthread_mutex_unlock(&panel_lock);
  if(deliver){dvm_ref saved=dvm_exception(v);bool parked=v->parked;uint64_t steps=v->call_steps;dvm_clear_exception(v);v->call_steps=0;union dvm_value a={.l=dvm_new_string(v,payload)},q={0};wipe(payload,sizeof payload);bool ok=invoke(v,target,method,"(Ljava/lang/String;)V",&a,1,&q);bool cancelled=ok&&!strcmp(method,"goBackWithResult");pthread_mutex_lock(&panel_lock);char dispatch_event[400];snprintf(dispatch_event,sizeof dispatch_event,"{\"type\":\"login/captcha-dispatch\",\"sessionId\":\"%lu\",\"requestId\":\"%s\",\"method\":\"%s\",\"ok\":%s}",session,request,method,ok?"true":"false");event_locked(dispatch_event);if(cancelled){captcha_reset_locked();submitted_ms=0;state_locked("ready",0,NULL);}else state_locked(ok?"captcha_verifying":"failed",1,ok?NULL:"captcha result dispatch failed");pthread_mutex_unlock(&panel_lock);dvm_clear_exception(v);v->exception=saved;v->parked=parked;v->call_steps=steps;}
  pthread_mutex_lock(&panel_lock);if(live!=v){captcha_reset_locked();wipe(account,sizeof account);wipe(password,sizeof password);live=v;session=(unsigned long)time(NULL);memset(responses,0,sizeof responses);response_next=0;panel_activity=panel_presenter=panel_security=0;ready=prepared=timed_out=sdk_callback=pending=required=0;request[0]=last[0]=0;submitted_ms=0;state_locked("preparing",0,NULL);}int prepare=!prepared;prepared=1;timeout_locked();pthread_mutex_unlock(&panel_lock);
  if(prepare){
  pthread_mutex_lock(&panel_lock);sdk_saved_known=sdk_saved_present=saved_pending=0;sdk_saved_name[0]=0;sdk_saved_refresh=1;pthread_mutex_unlock(&panel_lock);
+#ifdef BANDORI_DIAGNOSTICS
  path_home_selftest();
  extern void sqlite_runtime_column_name_selftest(struct dvm *);
  sqlite_runtime_column_name_selftest(v);
@@ -306,10 +309,12 @@ void login_panel_poll(struct dvm *v,dvm_ref caller){
  dvm_clear_exception(v);v->exception=web_test_saved;v->call_steps=web_test_steps;v->parked=web_test_parked;
  extern bool thread_runtime_memory_selftest(struct dvm *);
  thread_runtime_memory_selftest(v);
+#endif
 #ifdef LUNARIA_TASK6N_PERSISTENCE_PROBE
  extern void sqlite_runtime_persistence_probe(struct dvm *,dvm_ref);
  sqlite_runtime_persistence_probe(v,caller);
 #endif
+#ifdef BANDORI_DIAGNOSTICS
  task6l_io_selftest(v);
  task6j_model_selftest(v);
  extern bool dvm_task_profile_selftest(struct dvm *);
@@ -345,6 +350,7 @@ void login_panel_poll(struct dvm *v,dvm_ref caller){
   jni_throwable_pressure_selftest(v);
  extern bool jni_hashmap_dispatch_selftest(struct dvm *);
  jni_hashmap_dispatch_selftest(v);
+#endif
  dvm_ref saved=dvm_exception(v);bool parked=v->parked;uint64_t steps=v->call_steps;dvm_clear_exception(v);v->call_steps=0;preparing=1;
  dvm_ref activity=0,presenter=0;const char *component="com/gsc/account_login/AccountLoginActivity";
  /* ArkTS owns login UI; initialize SDK backend without Android UI lifecycle. */
@@ -405,26 +411,33 @@ static void init_evidence(struct dvm *v,struct dvm_method *m,dvm_ref self,const 
 }
 void login_panel_before_call(struct dvm *v,struct dvm_method *m,dvm_ref self,const uint32_t *args,int count){
  if(preparing||observing||!m||!m->cls)return;
+#ifdef BANDORI_DIAGNOSTICS
  diag6j_call(v,m,self,args,count,NULL,1,1);
  init_evidence(v,m,self,args,count,"enter",1);
  callback_evidence(v,m,args,count,"enter",1);
+#endif
  const char *next=NULL;
  if(count==1&&!strcmp(m->cls->name,"javax/crypto/Cipher")&&!strcmp(m->name,"getInstance")&&!strcmp(m->sig,"(Ljava/lang/String;)Ljavax/crypto/Cipher;")){const char *algorithm=dvm_string_utf8(v,args[0]);if(algorithm&&!strncmp(algorithm,"RSA",3))next="RSA";}
  bool callback=(!strcmp(m->name,"onSuccess")&&!strcmp(m->sig,"(Landroid/os/Bundle;)V"))||((!strcmp(m->name,"onError")||!strcmp(m->name,"onFailed"))&&!strcmp(m->sig,"(Lcom/bsgamesdk/android/callbacklistener/BSGameSdkError;)V"));
+ if(!callback&&!next)return;
  pthread_mutex_lock(&panel_lock);if(live==v&&busy&&!last[0]){if(callback){sdk_callback=1;state_locked("callback",1,NULL);}else if(next&&strcmp(phase,next)&&!timed_out)state_locked(next,1,NULL);}pthread_mutex_unlock(&panel_lock);
 }
 /* Observe real SDK response objects; never call ResponseBody.string ourselves. */
 void login_panel_trace(struct dvm *v,struct dvm_method *m,dvm_ref self,const uint32_t *args,int count,const union dvm_value *out,int ok){
  if(!m||!m->cls)return;web_listener_observe(v,m,self,args,count,ok);
+#ifdef BANDORI_DIAGNOSTICS
  const char *pc=m->cls->name;
  if(!strcmp(pc,"com/gsc/base/GSCBaseConfig")||!strcmp(pc,"com/gsc/base/utils/CommonTools")||!strcmp(pc,"com/gsc/base/utils/AgreementUtils")){
   bool selected=(!strcmp(pc,"com/gsc/base/GSCBaseConfig")&&(!strcmp(m->sig,"()Z")||!strcmp(m->name,"I")))||strstr(m->name,"Agreement")||!strcmp(m->name,"compareVersion");
   if(selected){FILE *pf=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/prefpersist-runtime.txt","a");if(pf){dprintf(fileno(pf),"PREFPERSIST sdk pid=%d class=%s method=%s sig=%s ok=%d exception=%u",getpid(),pc,m->name,m->sig,ok,v->exception);if(out&&!strcmp(m->sig,"()Z"))dprintf(fileno(pf)," result=%d",out->i);if(!strcmp(m->name,"openAgreement")&&count==2)dprintf(fileno(pf)," type=%u reason=%u",args[0],args[1]);if(!strcmp(m->name,"compareVersion")&&count==2){const char *a=dvm_string_utf8(v,args[0]),*b=dvm_string_utf8(v,args[1]);dprintf(fileno(pf)," left=%.80s right=%.80s result=%d",a?a:"null",b?b:"null",out?out->i:-1);}dprintf(fileno(pf),"\n");fclose(pf);}}
  }
+#endif
  if(observing||preparing)return;const char*c=m->cls->name;
+#ifdef BANDORI_DIAGNOSTICS
  diag6j_call(v,m,self,args,count,out,0,ok);
  init_evidence(v,m,self,args,count,"return",ok);
  callback_evidence(v,m,args,count,"return",ok);
+#endif
  title_init_failure(v,m,args,count,ok);
  /* Only the game's final SDK success callback establishes saved-login
   * metadata. HTTP code=0 and SDK-internal callbacks are insufficient. */

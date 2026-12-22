@@ -1,3 +1,4 @@
+#ifdef BANDORI_DIAGNOSTICS
 /* Numeric-only observation of REAL events. No VM access or file IO here.
  * Aggregate counters remain exact even if the bounded detail ring is full. */
 #define INPUT_OBS_CAP 4096u
@@ -89,3 +90,6 @@ static void input_obs_flush(void){
  for(unsigned i=0;i<8;i++)fprintf(f,"queue_wait_bucket_%u=%llu gil_retry_span_bucket_%u=%llu\n",i,(unsigned long long)atomic_load(&input_obs_wait_hist[i]),i,(unsigned long long)atomic_load(&input_obs_gil_hist[i]));
  fclose(f);
 }
+#else
+#define input_obs_gil(acquired) ((void)0)
+#endif

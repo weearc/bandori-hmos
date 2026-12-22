@@ -25,7 +25,10 @@ bool dvm_gc_contract_healthy(void);
 void dvm_gc_contract_snapshot(uint64_t *);
 bool dvm_gc_pin_checked(struct dvm *,uint32_t);
 bool dvm_gc_unpin_checked(struct dvm *,uint32_t);
+/* Only for discarded strong references. Returning the old value requires the regular unpin path. */
+bool dvm_gc_release_owned_pin(struct dvm *,uint32_t);
 bool dvm_gc_payload_scope_active(struct dvm *);
+bool dvm_gc_borrow_object(struct dvm *,uint32_t,struct dvm_object **);
 bool dvm_gc_require_payload_borrow(struct dvm *,uint32_t);
 dvm_gc_handle dvm_gc_handle_new(struct dvm *,uint32_t,unsigned);
 uint32_t dvm_gc_handle_ref(struct dvm *,dvm_gc_handle);

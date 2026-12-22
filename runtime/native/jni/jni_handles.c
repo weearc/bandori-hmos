@@ -97,6 +97,8 @@ static jni_handle_slot *slot_alloc_in_frame(jni_handle_table *table,
             }
         }
         slot->live = true;
+        if (kind == JNI_REF_LOCAL)
+            table->local_bits[i / 64u] |= UINT64_C(1) << (i % 64u);
         ++table->live_count;
         table->next_hint = (i + 1u) % table->capacity;
         return slot;
@@ -126,6 +128,10 @@ static void slot_release(jni_handle_table *table, jni_handle_slot *slot)
 {
     if (!slot || !slot->live) return;
     slot_unpin(table, slot);
+    if (slot->kind == JNI_REF_LOCAL) {
+        size_t i = (size_t)(slot - table->slots);
+        table->local_bits[i / 64u] &= ~(UINT64_C(1) << (i % 64u));
+    }
     slot->live = false;
     slot->object_ref = 0;
     slot->object_identity=0;
@@ -142,6 +148,12 @@ bool jni_handles_init(jni_handle_table *table, uint32_t capacity,
     memset(table, 0, sizeof(*table));
     table->slots = calloc(capacity, sizeof(*table->slots));
     if (!table->slots) return false;
+    table->local_bits = calloc((capacity - 1u) / 64u + 1u, sizeof(*table->local_bits));
+    if (!table->local_bits) {
+        free(table->slots);
+        table->slots = NULL;
+        return false;
+    }
     table->capacity = capacity;
     table->vm_tag = vm_tag;
     if (cb) table->cb = *cb;
@@ -161,6 +173,7 @@ void jni_handles_shutdown(jni_handle_table *table)
         free(table->slots);
         table->slots = NULL;
     }
+    free(table->local_bits);
     memset(table, 0, sizeof(*table));
 }
 
@@ -395,10 +408,16 @@ uint32_t jni_handle_frame_push(jni_handle_table *table)
 
 static void pop_frame_slots(jni_handle_table *table, uint32_t frame_id)
 {
-    for (uint32_t i = 0; i < table->capacity; ++i) {
-        jni_handle_slot *slot = &table->slots[i];
-        if (slot->live && slot->kind == JNI_REF_LOCAL && slot->frame_id == frame_id)
-            slot_release(table, slot);
+    /* GIL 保护位图和槽位。保留按槽号升序 unpin，跨线程和嵌套帧仍按完整 frame_id 区分。 */
+    for (size_t base = 0; base < table->capacity; base += 64u) {
+        uint64_t pending = table->local_bits[base / 64u];
+        while (pending) {
+            unsigned bit = (unsigned)__builtin_ctzll(pending);
+            pending &= pending - 1;
+            jni_handle_slot *slot = &table->slots[base + bit];
+            if (slot->frame_id == frame_id)
+                slot_release(table, slot);
+        }
     }
 }
 

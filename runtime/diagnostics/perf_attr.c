@@ -144,7 +144,14 @@ static void prepare_controls(void){
 }
 void perf_config_poll(void){
  prepare_controls();
- static uint64_t last;uint64_t now=perf_now();if(now-last<100000000ull)return;last=now;
+ /* The owner polls even without input. Keep file reads independent of
+  * touch frequency, and reserve rapid control changes for profiling. */
+#ifdef BANDORI_DIAGNOSTICS
+ const uint64_t interval=100000000ull;
+#else
+ const uint64_t interval=1000000000ull;
+#endif
+ static uint64_t last;uint64_t now=perf_now();if(now-last<interval)return;last=now;
  atomic_store(&level,read_flag("trace.level",0));atomic_store(&guard,read_flag("gc_frame_guard",1)==1);
  play_controls();
  atomic_store(&jitter_observe,read_flag("jitter-observe",0)==1);

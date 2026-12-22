@@ -105,11 +105,12 @@ static void *play_observer(void *unused){
  return NULL;
 }
 static void play_controls(void){
- if(read_flag("play-stall-profile",0)==1&&!atomic_load(&play_enabled)){
+ int requested=read_flag("play-stall-profile",0);
+ if(requested==1&&!atomic_load(&play_enabled)){
   atomic_store(&long_capture_first,atomic_load(&long_sequence));atomic_store(&long_dropped,0);
   atomic_store(&result_capture_start,atomic_load(&result_sequence));
   atomic_store(&play_frame_count,0);memset(play_frames,0,sizeof play_frames);atomic_store(&play_start,perf_now());
   if(!atomic_exchange(&play_thread_started,1)){pthread_t t;if(pthread_create(&t,NULL,play_observer,NULL)){atomic_store(&play_thread_started,0);return;}pthread_detach(t);}
   atomic_store(&play_enabled,1);
- }else if(read_flag("play-stall-profile",0)!=1&&perf_play_enabled())atomic_store(&play_enabled,2);
+ }else if(requested!=1&&perf_play_enabled())atomic_store(&play_enabled,2);
 }

@@ -212,7 +212,18 @@ static bool gc_fast_native_stack(struct gc_fast_mark *s){
  }
  return !s->failed;
 }
-static void gc_fast_configuration(struct dvm *vm){
+static void gc_fast_configuration(struct dvm *vm,bool force){
+ /* Allocation checks can be much more frequent than control changes.
+  * Never reuse a cached permission when entering the collector. */
+ static uint64_t last_read;
+ uint64_t now=dvm__now_ms();
+#ifdef BANDORI_DIAGNOSTICS
+ const uint64_t interval_ms=100;
+#else
+ const uint64_t interval_ms=1000;
+#endif
+ if(!force&&gc_fast_vm==vm&&gc_fast_initialized&&now-last_read<interval_ms)return;
+ last_read=now;
  perf_config_poll();
  if(gc_fast_vm!=vm){gc_fast_vm=vm;gc_fast_initialized=false;gc_fast_enabled=false;gc_fast_last=0;gc_fast_rollback_latched=false;gc_young_selftested=false;}
  if(!gc_fast_initialized){
@@ -301,7 +312,7 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
  if(!vm||!dvm_gil_held(vm)||gc_fast_running||vm->gc_initializing||vm->gc_destroying)return false;
  if(!dvm_gc_contract_healthy())return false;
  dvm_gc_metrics_attempt(reason);
- gc_fast_configuration(vm);if(!gc_fast_enabled)return false;
+ gc_fast_configuration(vm,true);if(!gc_fast_enabled)return false;
  if(!perf_gc_allowed(reason&&!strcmp(reason,"manual_debug")))return false;
  struct gil_site_scope gs __attribute__((cleanup(gil_site_leave)))=gil_site_enter("GC");
  gc_fast_running=true;gc_fast_owner=pthread_self();gc_fast_handoffs=0;
@@ -453,16 +464,19 @@ static uint64_t gc_fast_debug_last;
 static bool gc_frame_retry;
 static void gc_fast_debug_poll(struct dvm *vm){
  if(!vm||gc_fast_running||vm->gc_initializing||vm->gc_destroying||!dvm_gil_held(vm))return;
- /* NativeRender and the enclosing doFrame can call back into Java. With the
-  * opt-in policy, keep control reads/selftests off these active windows.
-  * Owner/safepoint polling outside frames still handles pending requests. */
+ /* Never poll files in a normal build while a frame is active. */
+#ifdef BANDORI_DIAGNOSTICS
  if(perf_frame_controls_deferred()&&perf_frame_in_progress())return;
+#else
+ if(perf_frame_in_progress())return;
+#endif
  uint64_t now=dvm__now_ms();if(now-gc_fast_debug_last<100)return;gc_fast_debug_last=now;
+#ifdef BANDORI_DIAGNOSTICS
  gil_observe_poll(vm);
- perf_config_poll();
+#endif
  static bool perf_tested;if(!perf_tested){perf_tested=true;if(!perf_guard_selftest()){gc_fast_rollback_latched=true;gc_fast_enabled=false;FILE *off=fopen(GC_FAST_DIR "gc-collection-enabled","w");if(off){fputs("0\n",off);fclose(off);}return;}}
  gc_fast_deferred_poll(vm);
- gc_fast_configuration(vm);
+ gc_fast_configuration(vm,false);
  if(!gc_young_selftested){gc_young_selftested=true;if(!gc_young_selftest(vm)){
   gc_fast_rollback_latched=true;gc_fast_enabled=false;FILE *off=fopen(GC_FAST_DIR "gc-collection-enabled","w");if(off){fputs("0\n",off);fclose(off);}return;
  }}
@@ -482,18 +496,22 @@ void dvm_gc_frame_boundary(struct dvm *vm){
  /* A return boundary is still on the render/Looper critical path. Never
   * turn a deferred manual request into a synchronous frame-tail collection. */
  if(perf_frame_controls_deferred())return;
+#ifdef BANDORI_DIAGNOSTICS
  perf_config_poll();
+#endif
  if(gc_frame_retry){gc_frame_retry=false;gc_fast_debug_last=0;gc_fast_debug_poll(vm);}
 }
 static void gc_fast_allocation_poll(struct dvm *vm,bool large){
  if(!vm||gc_fast_running||vm->gc_initializing||vm->gc_destroying||!dvm_gil_held(vm))return;
  if(!large&&(++gc_fast_poll%1024))return;
  if(!perf_gc_allowed(0))return; /* before configuration IO or full heap threshold scan */
- gc_fast_configuration(vm);if(!gc_fast_enabled)return;
+ gc_fast_configuration(vm,false);if(!gc_fast_enabled)return;
+ if(dvm__now_ms()-gc_fast_last<1000)return;
+ if(large){(void)dvm_gc_fast_collect(vm,"before_large_array");return;}
  struct vm_arena_diagnostic s;vm_arena_diagnostic_snapshot(&s);
  bool young_pressure=gc_young_only&&gc_young_used(vm)>GC_YOUNG_TRIGGER_BYTES;
- if((large||young_pressure||s.used>s.ordinary_limit*7u/10u)&&dvm__now_ms()-gc_fast_last>=1000)
-  (void)dvm_gc_fast_collect(vm,large?"before_large_array":young_pressure?"young_24MiB":"ordinary_70pct");
+ if(young_pressure||s.used>s.ordinary_limit*7u/10u)
+  (void)dvm_gc_fast_collect(vm,young_pressure?"young_24MiB":"ordinary_70pct");
 }
 void dvm_gc_fast_shutdown(struct dvm *vm){
  /* VM teardown is quiescent, before arena destruction: queued native nodes

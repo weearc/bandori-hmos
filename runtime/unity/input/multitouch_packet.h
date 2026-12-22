@@ -35,7 +35,14 @@ static int mt_normalize(mt_state *s,const mt_packet *host,mt_packet *out){
  if(action==0){
   if(changed>=0)return 3; /* duplicate DOWN, not a MOVE-count error */
   if(source<0||next.count==MT_MAX)return 4;
-  unsigned id=0;for(;id<32;id++){unsigned i=0;for(;i<next.count&&next.points[i].id!=(int)id;i++);if(i==next.count)break;}
+  uint32_t used=0;
+  for(unsigned i=0;i<next.count;i++){
+   unsigned active=(unsigned)next.points[i].id;
+   if(active>=32)return 4;
+   used|=1u<<active;
+  }
+  unsigned id=0;
+  while(id<32&&(used&(1u<<id)))++id;
   if(id==32)return 4;
   changed=(int)next.count;next.points[next.count]=host->points[source];next.points[next.count++].id=(int)id;
   if(next.count==1)next.down_ns=host->event_ns;

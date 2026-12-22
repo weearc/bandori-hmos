@@ -667,6 +667,9 @@ common.extend(['-Werror=implicit-function-declaration','-Werror=incompatible-poi
 android_stdio_probe = os.environ.get('ANDROID_STDIO_PROBE') == '1'
 if android_stdio_probe:
     common.append('-DLUNARIA_ANDROID_STDIO_PROBE=1')
+diagnostics = os.environ.get('BANDORI_DIAGNOSTICS') == '1'
+if diagnostics:
+    common.append('-DBANDORI_DIAGNOSTICS=1')
 if os.environ.get('DVM_GC_WRITE_BARRIER')=='1':
     common.append('-DDVM_GC_WRITE_BARRIER=1')
 android_abi_probe = os.environ.get('ANDROID_ABI_PROBE') == '1'
@@ -831,6 +834,7 @@ manifest = {
     'unity_library_preflight': unity_preflight,
     'nested_dlopen_probe': nested_dlopen,
     'unity_bootstrap_probe': unity_bootstrap,
+    'diagnostics': diagnostics,
     'candidate': candidate_label,
     'sha256': hashlib.sha256(library.read_bytes()).hexdigest(),
     'bytes': library.stat().st_size,

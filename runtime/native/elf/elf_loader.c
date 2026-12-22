@@ -19,7 +19,10 @@
 #include "elf_loader.h"
 #include "page_geometry.h"
 #include "android_dlfcn.h"
+#if defined(BANDORI_DIAGNOSTICS) || defined(LUNARIA_TASK8A)
+#define ELF_THREAD_DIAGNOSTICS
 #include "wait_context.h"
+#endif
 #include "android_sensor_shim.h"
 #include "android_property_shim.h"
 #include "android_looper_shim.h"
@@ -914,6 +917,7 @@ static char *shim_strncpy_trace(char *dest, const char *src, size_t n)
     return strncpy(dest, src, n);
 }
 
+#ifdef ELF_THREAD_DIAGNOSTICS
 /* Diagnostic wrapper: engine-created threads are the load/graphics workers.
  * Record the caller and start routine so a missing worker (nativeRender
  * waiting on FUTEX) can be distinguished from a failed pthread_create. */
@@ -1008,8 +1012,10 @@ static int shim_pthread_cond_timedwait(pthread_cond_t *c,pthread_mutex_t *m,cons
  perf_wait_enter(2,c,m,lr,__builtin_frame_address(0));
  int rc=pthread_cond_timedwait(c,m,ts);perf_wait_leave();result_black_wait(0,NULL,NULL);return rc;
 }
-static int shim_pthread_cond_signal(pthread_cond_t *c){return pthread_cond_signal(c);}
-static int shim_pthread_cond_broadcast(pthread_cond_t *c){return pthread_cond_broadcast(c);}
+#else
+/* 宿主心跳保留同一个入口，普通构建不收集等待现场。 */
+void result_black_wait_snapshot(void) {}
+#endif
 
 static int shim_vsnprintf_chk(char *dest, size_t supplied_size, int flags,
                               size_t dest_len_from_compiler,
@@ -1255,12 +1261,19 @@ static const struct shim_entry g_shims[] = {
     {"mkdir", (void *)(uintptr_t)&shim_guest_mkdir, 0},
     {"opendir", (void *)(uintptr_t)&shim_guest_opendir, 0},
     {"open", (void *)(uintptr_t)&shim_traced_open, 0},
+#ifdef ELF_THREAD_DIAGNOSTICS
     {"pthread_create", (void *)(uintptr_t)&shim_pthread_create, 0},
     {"pthread_getspecific", (void *)(uintptr_t)&shim_pthread_getspecific, 0},
     {"pthread_cond_wait", (void *)(uintptr_t)&shim_pthread_cond_wait, 0},
     {"pthread_cond_timedwait", (void *)(uintptr_t)&shim_pthread_cond_timedwait, 0},
-    {"pthread_cond_signal", (void *)(uintptr_t)&shim_pthread_cond_signal, 0},
-    {"pthread_cond_broadcast", (void *)(uintptr_t)&shim_pthread_cond_broadcast, 0},
+#else
+    {"pthread_create", (void *)(uintptr_t)&pthread_create, 0},
+    {"pthread_getspecific", (void *)(uintptr_t)&pthread_getspecific, 0},
+    {"pthread_cond_wait", (void *)(uintptr_t)&pthread_cond_wait, 0},
+    {"pthread_cond_timedwait", (void *)(uintptr_t)&pthread_cond_timedwait, 0},
+#endif
+    {"pthread_cond_signal", (void *)(uintptr_t)&pthread_cond_signal, 0},
+    {"pthread_cond_broadcast", (void *)(uintptr_t)&pthread_cond_broadcast, 0},
     {"fopen", (void *)(uintptr_t)&android_stdio_fopen, 0},
     {"fclose", (void *)(uintptr_t)&android_stdio_fclose, 0},
     {"fflush", (void *)(uintptr_t)&android_stdio_fflush, 0},

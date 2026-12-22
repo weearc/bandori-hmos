@@ -43,6 +43,9 @@ static bool active;
 static size_t limit,used,peak,denied,live_bytes,live_requested,peak_live,allocations,reused;
 static size_t next_region_id;
 static region *regions;
+/* Guest headers arrive in runs within a single heap block. This hint is
+ * protected by lock and cleared before freeing or coalescing its block. */
+static block *object_block_hint;
 static block *free_bins[FREE_BINS];
 static _Thread_local unsigned emergency;
 static struct vm_arena_diagnostic diagnostic;
@@ -259,6 +262,7 @@ static void *allocate_locked(size_t n,uintptr_t caller){
  return b+1;
 }
 static void release_locked(block *b){
+ if(object_block_hint==b)object_block_hint=NULL;
  if(b->h.external){size_t span=b->h.span;if(!munmap(b,span)){external.bytes-=span;external.physical_reclaimed_bytes+=span;}else sdk_trace_fprintf(stderr,"EXTERNAL_PAYLOAD_RELEASE_FAILED errno=%d bytes=%zu\n",errno,span);return;}
  region *r=b->h.owner;if(!r){free(b);return;}
  object_bitmap_clear(r,b+1,b->h.span-sizeof(block));
@@ -397,13 +401,16 @@ bool vm_arena_locate(const void *pointer,size_t *region_id,bool *allocation_star
 bool vm_arena_object_start_set(const void *pointer,bool present){
  if(!pointer)return false;uintptr_t address=(uintptr_t)pointer;bool valid=false;
  pthread_mutex_lock(&lock);
- for(region *r=regions;r;r=r->next){uintptr_t base=(uintptr_t)r->data;
+ block *hint=object_block_hint;
+ bool cached=hint&&hint->h.allocated&&address>=(uintptr_t)(hint+1)&&
+             address-(uintptr_t)(hint+1)<hint->h.requested;
+ for(region *r=cached?hint->h.owner:regions;r;r=r->next){uintptr_t base=(uintptr_t)r->data;
   if(address<base||address-base>=r->capacity)continue;
   size_t offset=(size_t)(address-base);if(offset%ALIGNMENT)break;
-  if(!present)valid=true;
+  if(!present||cached)valid=true;
   else for(size_t at=0;at<r->bump;){block *b=(block *)(r->data+at);
    size_t payload=at+sizeof(block);
-   if(b->h.allocated&&offset>=payload&&offset-payload<b->h.requested){valid=true;break;}
+   if(b->h.allocated&&offset>=payload&&offset-payload<b->h.requested){object_block_hint=b;valid=true;break;}
    if(offset<at+b->h.span)break;at+=b->h.span;
   }
   if(valid){size_t bit=offset/ALIGNMENT;unsigned char mask=(unsigned char)(1u<<(bit%8));
@@ -423,6 +430,7 @@ bool vm_arena_object_start(const void *pointer){
 }
 void vm_arena_end(void){
  pthread_mutex_lock(&lock);size_t residue=used,maximum=limit,high=peak,failures=denied,live=live_bytes;
+ object_block_hint=NULL;
  while(regions){region *r=regions;regions=r->next;free(r);}memset(free_bins,0,sizeof free_bins);
  used=live_bytes=live_requested=allocations=0;active=false;pthread_mutex_unlock(&lock);
  sdk_trace_fprintf(stderr,"VM_ARENA_END limit=%zu peak=%zu denied=%zu residual_reclaimed=%zu live_charge=%zu\n",maximum,high,failures,residue,live);

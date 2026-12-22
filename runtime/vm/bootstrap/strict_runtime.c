@@ -123,6 +123,7 @@ int sdk_trace_fprintf(FILE *f, const char *fmt, ...) {
 int sdk_trace_fputc(int ch,FILE *f){sdk_trace_fprintf(f,"%c",ch);return ch;}
 static void trace_missing_increment(void){pthread_mutex_lock(&trace_lock);++missing;pthread_mutex_unlock(&trace_lock);}
 void sdk_trace_async_failure(struct dvm *v,const char *where){trace_missing_increment();char why[1024];dvm_describe_exception(v,dvm_exception(v),why,sizeof why);sdk_trace_fprintf(stderr,"ASYNC_FAILURE where=%s exception=%s\n",where,why);}
+#ifdef BANDORI_DIAGNOSTICS
 /* Class-name integrity checkpoints.
  *
  * The corruption is only noticed at the next class_lookup, so the reporting
@@ -161,6 +162,7 @@ static bool class_check_wanted(const char *c,const char *m){
         (!strcmp(c,"java/text/SimpleDateFormat")&&!strcmp(m,"<init>")) ||
         (!strcmp(c,"android/os/Process")&&!strcmp(m,"myTid"));
 }
+#endif
 static bool external(void *u,struct dvm *vm,const char *c,const char *m,const char *s,dvm_ref self,const union dvm_value *a,int n,union dvm_value *out) {
  (void)u;(void)self;(void)a;(void)n;(void)out;
  /* java.lang.Object has no superclass constructor body or observable fields. */
@@ -169,12 +171,11 @@ static bool external(void *u,struct dvm *vm,const char *c,const char *m,const ch
  if(!strcmp(c,"android/os/Handler")&&!strcmp(m,"handleMessage")&&!strcmp(s,"(Landroid/os/Message;)V")) return true;
  if(set_runtime_call(vm,c,m,s,self,a,n,out)||proxy_runtime_call(vm,c,m,s,self,a,n,out)||socket_runtime_call(vm,c,m,s,self,a,n,out)||object_runtime_call(vm,c,m,s,self,a,n,out)||list_views_call(vm,c,m,s,self,a,n,out)||platform_runtime_call(vm,c,m,s,self,a,n,out)||array_runtime_call(vm,c,m,s,self,a,n,out)||reflection_runtime_call(vm,c,m,s,self,a,n,out)||prefs_runtime_call(vm,c,m,s,self,a,n,out)||string_runtime_call(vm,c,m,s,self,a,n,out)||json_runtime_call(vm,c,m,s,self,a,n,out)||file_runtime_call(vm,c,m,s,self,a,n,out)||asset_reader_call(vm,c,m,s,self,a,n,out)||package_metadata_call(vm,c,m,s,self,a,n,out)||throwable_reference_call(vm,c,m,s,self,a,n,out)||enum_runtime_call(vm,c,m,s,self,a,n,out)||java_log_runtime_call(vm,c,m,s,self,a,n,out)||activity_runtime_call(vm,c,m,s,self,a,n,out)||executor_runtime_call(vm,c,m,s,self,a,n,out)||numeric_runtime_call(vm,c,m,s,self,a,n,out)||thread_runtime_call(vm,c,m,s,self,a,n,out)||runtime_extra_call(vm,c,m,s,self,a,n,out)||collections_call(vm,c,m,s,self,a,n,out)||java_basics_call(vm,c,m,s,self,a,n,out)||android_basics_call(vm,c,m,s,self,a,n,out)||guest_profile_call(vm,c,m,s,out)){
   sdk_trace_fprintf(stderr,"JAVA_API %s.%s%s\n",c,m,s);
-  /* IdReader.doRead is only one detection path; corruption has also been
-    * detected from DiskLogAdapter, RealConnection and BLPRefManager.  Sample
-    * every 128th successful runtime call as a broad sweep so a writer on any
-    * other path still gets bracketed between two CLASS_CHECK lines. */
-  if((++class_check_tick&127u)==0)check_class_names(vm,"sample");
+#ifdef BANDORI_DIAGNOSTICS
+  bool sample=(++class_check_tick&127u)==0;
   if(class_check_wanted(c,m))check_class_names(vm,c);
+  else if(sample)check_class_names(vm,"sample");
+#endif
   return true;
  }
  sdk_trace_missing_api(c,m,s);

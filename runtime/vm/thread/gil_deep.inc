@@ -59,7 +59,12 @@ static void gil_deep_tick(uint32_t pc){
   * are inserted once on return/release, so top ten contains distinct spans. */
 }
 static void gil_deep_pause(void){deep_finish("gil_release");}
-static void gil_deep_resume(void){deep_best=(struct deep_record){0};if(atomic_load(&gil_deep_enabled))deep_start();else deep_since=0;}
+static void gil_deep_resume(void){
+ /* Zero duration means no sample. deep_snapshot replaces the entire record
+  * before any of its text fields are read, even after a runtime mode change. */
+ deep_best.ns=0;
+ if(atomic_load(&gil_deep_enabled))deep_start();else deep_since=0;
+}
 static void gil_deep_hold_end(struct dvm *vm,uint64_t ns){
  (void)vm;if(!atomic_load(&gil_deep_enabled))return;deep_finish("hold_end");
  struct deep_record r=deep_best;if(!r.ns)deep_snapshot(&r,ns,"hold_no_leaf");

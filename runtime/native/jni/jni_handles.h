@@ -65,6 +65,7 @@ typedef struct jni_handle_slot {
 
 typedef struct jni_handle_table {
     jni_handle_slot *slots;
+    uint64_t *local_bits;     /* 每个存活的 local 对应一位，包括本地 class 引用 */
     uint32_t capacity;
     uint32_t next_hint;
     uint32_t live_count;

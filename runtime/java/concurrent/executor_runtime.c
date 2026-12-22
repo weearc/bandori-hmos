@@ -469,13 +469,13 @@ static bool executor_worker_run(struct dvm *v,dvm_ref self,const union dvm_value
   struct dvm_class *task_class=dvm_object_class(v,task);
   sdk_trace_fprintf(stderr,"EXECUTOR_SLICE enter thread=%u task=%u class=%s inherited=%llu limit=100000\n",v->cur_thread,task,task_class?task_class->name:"?",(unsigned long long)saved_steps);
   v->call_steps=0;dvm_set_step_limit(v,100000);
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(BANDORI_DIAGNOSTICS)
   extern bool dvm_task_profile_begin(struct dvm *,dvm_ref,const char *);
   extern void dvm_task_profile_end(struct dvm *);
   bool profiled=dvm_task_profile_begin(v,task,task_class?task_class->name:"?");
 #endif
   bool ok=!dvm_is_stopping(v)&&invoke_runnable(v,task);bool failed=!ok||dvm_exception(v);
-#ifdef LUNARIA_UNITY_PLAYER_PROBE
+#if defined(LUNARIA_UNITY_PLAYER_PROBE) && defined(BANDORI_DIAGNOSTICS)
   if(profiled)dvm_task_profile_end(v);
 #endif
   sdk_trace_fprintf(stderr,"EXECUTOR_SLICE exit thread=%u task=%u steps=%llu failed=%d\n",v->cur_thread,task,(unsigned long long)v->call_steps,failed);

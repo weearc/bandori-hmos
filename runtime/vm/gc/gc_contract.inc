@@ -38,10 +38,20 @@ bool dvm_gc_pin_checked(struct dvm *vm,uint32_t ref){
  if(o->pins==UINT32_MAX)return dvm_gc_contract_fail(vm,GC_CONTRACT_PIN_OVERFLOW);
  ++o->pins;return true;
 }
-bool dvm_gc_unpin_checked(struct dvm *vm,uint32_t ref){
+static struct dvm_object *gc_peek_object(struct dvm *,dvm_ref);
+static bool gc_release_pin_checked(struct dvm *vm,uint32_t ref,bool borrow){
  if(!gc_contract_access(vm))return dvm_gc_contract_fail(vm,GC_CONTRACT_NON_GIL);
- struct dvm_object *o=dvm__obj(vm,ref);
+ struct dvm_object *o=borrow?dvm__obj(vm,ref):gc_peek_object(vm,ref);
  if(!o)return ref?dvm_gc_contract_fail(vm,GC_CONTRACT_IDENTITY):true;
  if(!o->pins)return dvm_gc_contract_fail(vm,GC_CONTRACT_PIN_UNDERFLOW);
  --o->pins;return true;
+}
+bool dvm_gc_unpin_checked(struct dvm *vm,uint32_t ref){
+ return gc_release_pin_checked(vm,ref,true);
+}
+/* A discarded strong edge owns a pin until this decrement. Only the header
+ * is needed, and no pointer or guest ref escapes. Avoid borrowing every
+ * discarded element in the caller's native scope during bulk cleanup. */
+bool dvm_gc_release_owned_pin(struct dvm *vm,uint32_t ref){
+ return gc_release_pin_checked(vm,ref,false);
 }

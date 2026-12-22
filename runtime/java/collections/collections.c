@@ -16,7 +16,6 @@
 #define RETL(x) do{out->l=(x);return true;}while(0)
 #define RETV() return true
 #define fprintf sdk_trace_fprintf
-static void list_gc_destroy(void *p){free(p);}
 static void iterator_gc_destroy(void *p){free(p);}
 /* Included storage helpers must reject a failed live body/payload admission,
  * too. Their payload returns borrow the dispatch/builtin operation interval. */
@@ -211,23 +210,40 @@ static bool bulk_add(struct dvm *v,dvm_ref self,dvm_ref source,int at,union dvm_
  * If equals throws, elements removed before the failing element stay removed
  * and the unprocessed tail is moved down, matching ArrayList.batchRemove's
  * finally block. */
-static bool list_remove_all_abort(struct dvm *v,struct rt_list *l,uint32_t keep,uint32_t at){
- if(keep!=at){memmove(&l->items[keep],&l->items[at],(size_t)(l->size-at)*sizeof(dvm_ref));l->size=keep+(l->size-at);++l->mod_count;}
- return true;
-}
 static bool list_remove_all(struct dvm *v,dvm_ref self,const union dvm_value *a,int nargs,union dvm_value *out){
  (void)nargs;
  dvm_ref array=snapshot(v,a&&nargs>0?a[0].l:0);if(!array)return true;
  struct rt_list *l=list_of(v,self);
  if(!l){dvm__throw(v,"java/lang/IllegalStateException","ArrayList constructor not called");return true;}
- uint32_t n=dvm_array_length(v,array),keep=0,i=0;dvm_ref *items=dvm_array_data(v,array);bool changed=false;
+ struct dvm_object *owner=dvm__obj(v,self);
+ if(!owner)return true;
+ uint32_t n=dvm_array_length(v,array),keep=0,i=0,version=l->mod_count;
+ dvm_ref *items=dvm_array_data(v,array);
  for(;i<l->size;++i){
   bool hit=false;
-  for(uint32_t j=0;j<n;++j){bool equal=java_basics_equal(v,l->items[i],items[j]);if(dvm_exception(v))return list_remove_all_abort(v,l,keep,i);if(equal){hit=true;break;}}
-  if(hit)changed=true;else l->items[keep++]=l->items[i];
+  for(uint32_t j=0;j<n;++j){
+   hit=java_basics_equal(v,l->items[i],items[j]);
+   if(owner->data!=l||l->mod_count!=version){
+    if(!dvm_exception(v))dvm__throw(v,"java/util/ConcurrentModificationException","removeAll");
+    return true;
+   }
+   if(dvm_exception(v))goto finish;
+   if(hit)break;
+  }
+  if(!hit){
+   /* Keep removed items in [keep,i) until all callbacks are done. Each
+    * slot still owns exactly one pin even if equals throws or reenters. */
+   if(keep!=i){dvm_ref removed=l->items[keep];l->items[keep]=l->items[i];l->items[i]=removed;}
+   ++keep;
+  }
  }
- if(changed){l->size=keep;++l->mod_count;}
- out->i=changed;return true;
+finish:
+ if(keep!=i){
+  list_release_range(l,keep,i);
+  memmove(l->items+keep,l->items+i,(size_t)(l->size-i)*sizeof(dvm_ref));
+  l->size-=i-keep;++l->mod_count;
+ }
+ out->i=keep!=i;return true;
 }
 struct iterator{dvm_ref target;uint32_t cursor,expected;int64_t last;};
 static bool iterator_call(struct dvm *v,const char *m,const char *sig,dvm_ref self,union dvm_value *out){
@@ -343,11 +359,8 @@ static bool entry_call(struct dvm *v,const char *m,const char *sig,dvm_ref self,
   if(dvm_exception(v))return true;
   struct rt_map *mp=entry_map_data(v,e->map);
   if(!mp||at<0||(uint32_t)at>=mp->size){dvm__throw(v,"java/lang/IllegalStateException","Map.Entry key is no longer mapped");return true;}
-  dvm_ref old=mp->e[at].v;
-  if(mp->weak_keys)dvm_pin(v,a[0].l);
-  mp->e[at].v=a[0].l;
+  dvm_ref old=replace_pinned(v,&mp->e[at].v,a[0].l);
   if(mp->e[at].node)(void)dvm_set_field(v,mp->e[at].node,"value","Ljava/lang/Object;",a[0]);
-  if(mp->weak_keys)dvm_unpin(v,old);else if(a[0].l)dvm_pin(v,a[0].l);
   entry_store_snapshot(v,e,a[0].l);
   out->l=old;return true;
  }
@@ -2672,7 +2685,8 @@ static bool collections_add_all(struct dvm *v,dvm_ref collection,dvm_ref element
 static bool collection_sort(struct dvm *v,dvm_ref list,dvm_ref comparator,union dvm_value *out){
  (void)out;
  const dvm_ref gc_ref_o_82=(list); if(!gc_operation_admit(v,gc_ref_o_82))return 0;
- if(!dvm__obj(v,gc_ref_o_82)){dvm__throw(v,"java/lang/NullPointerException","Collections.sort list");return false;}
+ struct dvm_object *owner=dvm__obj(v,gc_ref_o_82);
+ if(!owner){dvm__throw(v,"java/lang/NullPointerException","Collections.sort list");return false;}
  struct rt_list *l=list_of(v,list);
  if(!l){dvm__throw(v,"java/lang/UnsupportedOperationException","Collections.sort receiver is not a mutable list");return false;}
  struct dvm_method *cmp=NULL;struct dvm_class *cc=NULL;
@@ -2682,6 +2696,7 @@ static bool collection_sort(struct dvm *v,dvm_ref list,dvm_ref comparator,union 
    dvm__throw(v,"java/lang/UnsupportedOperationException","Comparator.compare(Object,Object) is unavailable");return false;
   }
  }
+ uint32_t version=l->mod_count;
  for(uint32_t i=1;i<l->size;i++){
   dvm_ref key=l->items[i];int64_t j=(int64_t)i-1;
   while(j>=0){
@@ -2689,6 +2704,9 @@ static bool collection_sort(struct dvm *v,dvm_ref list,dvm_ref comparator,union 
    if(cmp){
     union dvm_value args[2]={{.l=key},{.l=l->items[j]}},result={0};
     if(!dvm_call(v,cmp,comparator,args,2,&result)||dvm_exception(v))return false;
+    if(owner->data!=l||version!=l->mod_count||l->items[i]!=key){
+     dvm__throw(v,"java/util/ConcurrentModificationException","Collections.sort");return false;
+    }
     order=result.i;
    }else{
     union dvm_value arg={.l=l->items[j]},result={0};
@@ -2699,9 +2717,15 @@ static bool collection_sort(struct dvm *v,dvm_ref list,dvm_ref comparator,union 
     order=result.i;
    }
    if(order>=0)break;
-   l->items[j+1]=l->items[j];--j;
+   --j;
   }
-  l->items[j+1]=key;
+  /* Commit a whole move after comparison so a throwing comparator cannot
+   * duplicate a slot and lose the corresponding pin for the original key. */
+  uint32_t at=(uint32_t)(j+1);
+  if(at!=i){
+   memmove(&l->items[at+1],&l->items[at],(i-at)*sizeof(dvm_ref));
+   l->items[at]=key;
+  }
  }
  l->mod_count++;
  return true;

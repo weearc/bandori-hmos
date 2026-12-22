@@ -17,7 +17,8 @@ struct gc_operation {
  bool owned;
 };
 static inline bool gc_operation_begin_at(struct dvm *v,struct gc_operation *g,const char *file,unsigned line){
- memset(g,0,sizeof *g);
+ /* native_enter initializes the scope only when this operation owns it. */
+ g->owned=false;
  if(dvm_gc_payload_scope_active(v))return true;
  g->owned=true;
  bool ok=dvm_gc_native_enter(v,&g->scope,0,"()V",NULL,0);
@@ -31,22 +32,24 @@ static inline void gc_operation_end(struct gc_operation *g){
 static inline void gc_operation_result(struct gc_operation *g,const char *sig,dvm_ref ref){
  if(g->owned)dvm_gc_native_leave_result(&g->scope,sig,ref);
 }
-static inline bool gc_operation_admit_at(struct dvm *v,dvm_ref ref,const char *file,unsigned line){
+static inline bool gc_operation_lookup_at(struct dvm *v,dvm_ref ref,struct dvm_object **out,const char *file,unsigned line){
+ if(out)*out=NULL;
  if(!dvm_gc_payload_scope_active(v)){
   gc_operation_rejection(file,line,"admit_missing_scope");
   return dvm_gc_contract_fail(v,GC_CONTRACT_MISSING_SCOPE);
  }
  if(!ref)return true;
- if(dvm_gc_require_payload_borrow(v,ref))return true;
+ if(dvm_gc_borrow_object(v,ref,out))return true;
  /* A dead/invalid receiver was already handled by each original dispatcher.
   * Keep that path and its exact exception; never treat a failed live borrow
   * as a successful admission. */
  return dvm_gc_payload_scope_active(v)&&!dvm__obj(v,ref);
 }
-#define gc_operation_admit(v,ref) gc_operation_admit_at(v,ref,__FILE__,__LINE__)
+#define gc_operation_lookup(v,ref,out) gc_operation_lookup_at(v,ref,out,__FILE__,__LINE__)
+#define gc_operation_admit(v,ref) gc_operation_lookup(v,ref,NULL)
 static inline struct dvm_object *gc_operation_object(struct dvm *v,dvm_ref ref){
- if(!gc_operation_admit(v,ref))return NULL;
- return dvm__obj(v,ref);
+ struct dvm_object *o;
+ return gc_operation_lookup(v,ref,&o)?o:NULL;
 }
 
 /* Visitors receive a raw body under the collector's GIL. Unlike ordinary
