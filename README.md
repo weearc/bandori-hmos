@@ -10,6 +10,7 @@
 | --- | --- |
 | 打开 HarmonyOS 工程 | 用 DevEco Studio 打开 [app/](app/) |
 | 准备 APK 与编译原生运行时 | [构建说明](docs/BUILD.md) |
+| 查看版本更新 | [变更记录](docs/CHANGELOG.md) |
 | 了解启动流程、查找模块或添加源码 | [架构与维护约定](docs/ARCHITECTURE.md) |
 | 了解目标平台与适配范围 | [兼容性](docs/COMPATIBILITY.md) |
 | 查看许可证与第三方来源 | [许可与来源](docs/LEGAL.md) |
