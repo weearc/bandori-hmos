@@ -732,7 +732,9 @@ static bool run_foreground_lifecycle(state *s){
 }
 static int run_activity(void*u){state*s=u;
  ed_start(); /* Dedicated native controls/epoch writer, before Unity startup. */
- /* Startup HAP assertions run before Unity has created a render thread. */
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
+ /* Only the standalone probe may run negative tests. Invalid JNI releases
+  * latch a process-wide fault that blocks collection in the persistent VM. */
  extern bool mem_long_cache_selftest(struct dvm *),mem_reflection_cache_selftest(struct dvm *);
  if(!mem_long_cache_selftest(s->vm)||!mem_reflection_cache_selftest(s->vm)){
   require_record(s,fprintf(s->file,"event=mem_long_selftest ok=0 startup_fail_closed=1\n"));return -1;
@@ -754,7 +756,6 @@ static int run_activity(void*u){state*s=u;
   require_record(s,fprintf(s->file,"event=gc1_foundation_selftest ok=0 startup_fail_closed=1\n"));return -1;
  }
  extern bool dvm_gc_handles_selftest(struct dvm *,const char *);
- extern bool jni_gc_selftest(struct dvm *,const char *);
  if(!dvm_gc_handles_selftest(s->vm,"/data/storage/el2/base/haps/entry/files/sdkdex/gc2-selftest.txt")||
     !jni_gc_selftest(s->vm,"/data/storage/el2/base/haps/entry/files/sdkdex/gc2-jni-selftest.txt")){
   require_record(s,fprintf(s->file,"event=gc2_handles_selftest ok=0 startup_fail_closed=1\n"));return -1;
@@ -764,6 +765,7 @@ static int run_activity(void*u){state*s=u;
   require_record(s,fprintf(s->file,"event=gc2_microbenchmark ok=0 startup_fail_closed=1\n"));return -1;
  }
  require_record(s,fprintf(s->file,"event=gc2_microbenchmark ok=1 workload=dex_int_loop_v1_8x2000 unity_frames_measured=0\n"));
+#endif
 #ifdef LUNARIA_TASK8A
  task8a_beat(2);task8a_watch_start();
  extern bool jni_statfs_reflection_selftest(struct dvm *,const char *);
@@ -780,8 +782,10 @@ static int run_activity(void*u){state*s=u;
  char app_error[768]="-";if(dvm_exception(s->vm))dvm_describe_exception(s->vm,dvm_exception(s->vm),app_error,sizeof app_error);
  require_record(s,fprintf(s->file,"event=application_lifecycle original=1 receiver=%u ok=%d exception=%u detail=%s\n",application,app_ok,dvm_exception(s->vm),app_error));
  if(!app_ok||dvm_exception(s->vm)||jni_bridge_pending(s->bridge))return -1;
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
  extern bool activity_runtime_ui_policy_selftest(struct dvm *);
  if(!activity_runtime_ui_policy_selftest(s->vm)){require_record(s,fprintf(s->file,"event=ui_policy_selftest ok=0 startup_fail_closed=1\n"));return -1;}
+#endif
  /* APK 的启动 Activity 是渠道子类 com.bilibili.star.bili.BaseMainActivity
   * （extends UnityPlayerActivity）。它的 onCreate 构造游戏 Java 桥的
   * UnityAgent 单例，托管层随后通过 UnityAgent.getInstance() 取用；实例化
@@ -803,9 +807,11 @@ static int run_activity(void*u){state*s=u;
   require_record(s,fprintf(s->file,"event=failed stage=bind_diagnostic_launch_intent exception=%u\n",dvm_exception(s->vm)));return -1;
  }
  require_record(s,fprintf(s->file,"event=diagnostic_launch_intent_bound intent=%u empty_extras=1 original_launcher_route=0\n",intent));
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
  if(!jni_activity_get_intent_selftest(s->vm,s->activity,intent)){
   require_record(s,fprintf(s->file,"event=failed stage=JNI_activity_getIntent_selftest\n"));return -1;
  }
+#endif
  OH_LOG_Print(LOG_APP,LOG_INFO,0xFF00,"NativeProbeLife","UNITY_ACTIVITY_CREATE pid=%{public}d receiver=%{public}u mono_ns=%{public}llu",getpid(),s->activity,(unsigned long long)perf_now());
  union dvm_value arg={.l=0};memset(&out,0,sizeof(out));require_record(s,fprintf(s->file,"event=activity_onCreate_enter receiver=%u bundle=0\n",s->activity));s->create_ok=dvm_call(s->vm,oncreate,s->activity,&arg,1,&out);
  require_record(s,fprintf(s->file,"event=activity_onCreate_returned ok=%d exception=%u pending=%d\n",s->create_ok,dvm_exception(s->vm),jni_bridge_pending(s->bridge)));if(!s->create_ok||dvm_exception(s->vm)||jni_bridge_pending(s->bridge))return -1;
@@ -863,6 +869,7 @@ int unity_player_probe_run(struct dvm*vm,const char*dir,const char*reportdir){
  require_record(&s,fprintf(f,"event=begin candidate=%s pid=%ld thread=%llu library_dir=%s host_ui_queue_bound=0 engine_may_start=1\n",LUNARIA_CONSTRUCTOR_CANDIDATE,(long)getpid(),(unsigned long long)(uintptr_t)pthread_self(),dir));
  const char *failure_stage="bridge_or_main_registration";
  if(!s.bridge||!jni_bridge_thread_is_attached(s.bridge)||jni_bridge_pending(s.bridge)||dvm_exception(vm)||!jni_bridge_native_registered(vm,"com/unity3d/player/NativeLoader","load","(Ljava/lang/String;)Z")||!jni_bridge_native_registered(vm,"com/unity3d/player/NativeLoader","unload","()Z")){require_record(&s,fprintf(f,"event=failed stage=bridge_or_main_registration\n"));goto done;}
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
  extern bool click_up_class_selftest(struct dvm *);
  failure_stage="click_up_class_selftest";
  if(!click_up_class_selftest(s.vm)){require_record(&s,fprintf(f,"event=failed stage=click_up_class_selftest\n"));goto done;}
@@ -874,8 +881,11 @@ int unity_player_probe_run(struct dvm*vm,const char*dir,const char*reportdir){
  if(!jni_exception_copy_selftest()){require_record(&s,fprintf(f,"event=failed stage=jni_exception_copy_selftest\n"));goto done;}
  failure_stage="JNI_forName_selftest";
  if(!jni_forname_selftest(jni_bridge_env(s.bridge))){require_record(&s,fprintf(f,"event=failed stage=JNI_forName_selftest\n"));goto done;}
+#endif
+#if !defined(LUNARIA_TASK7_LOGIN_PANEL) || defined(BANDORI_DIAGNOSTICS)
  extern void jni_sweep_start(struct dvm *);
  jni_sweep_start(s.vm);
+#endif
  failure_stage="library_already_initialized";
  for(int i=0;i<2;i++){n=snprintf(path,sizeof path,"%s/%s",dir,i?"libil2cpp.so":"libunity.so");if(n<0||(size_t)n>=sizeof path)goto done;elf_loader_t*l=elf_loader_acquire_initialized_cached(path,why,sizeof why);if(l){elf_loader_close(l);require_record(&s,fprintf(f,"event=failed stage=library_already_initialized path=%s\n",path));goto done;}}
  failure_stage="guest_main_looper";

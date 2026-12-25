@@ -486,6 +486,10 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
  }
  uint64_t sweep_end=gc_fast_ns();gc_fast_slice_end(&s,"sweep",true);
  uint64_t promotion_end=sweep_end; /* Promotion is part of the sweep. */
+ /* A fully quarantined graph has a valid inventory but cannot establish
+  * a new pressure baseline or satisfy a pending collection request. */
+ bool quarantined=complete&&s.retain_all;
+ if(quarantined){complete=false;abort_reason=s.retain_reason;}
  size_t after=vm_arena_used();vm_external_snapshot(&ea);vm_arena_region_snapshot(&ra);
  uint64_t touch_queued_after=0,touch_dropped_after=0;touch_valid=touch_valid&&sdk_input_gc_touch_snapshot(&touch_queued_after,&touch_dropped_after);
  gc_fast_last_unknown=s.unknown;gc_fast_last_quarantine=s.quarantine;gc_fast_last_handoffs=gc_fast_handoffs;
@@ -509,7 +513,7 @@ bool dvm_gc_fast_collect(struct dvm *vm,const char *reason){
   if(young_first)fputs("pid,mono_ms,young_only,completed,marked,reclaimed,promoted,old_scanned,young_used_before,young_used_after,young_reclaimed_accounted_bytes,pause_ms,prepare_ms,roots_ms,old_scan_ms,young_mark_ms,sweep_ms,promotion_ms,exit_ms,bad_self,dropped_before,dropped_after,moving_enabled\n",yf);
   fprintf(yf,"%d,%llu,%d,%d,%zu,%zu,%zu,%zu,%zu,%zu,%zu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%zu,%llu,%llu,0\n",getpid(),(unsigned long long)begin,s.young_only,complete,young_marked,reclaimed,promoted,old_scanned,young_before,young_after,young_reclaimed_bytes,hold_ms,(double)(scratch_end-wall_begin)/1e6,(double)(old_begin-scratch_end)/1e6,(double)(old_end-old_begin)/1e6,(double)(mark_end-old_end)/1e6,(double)(sweep_end-mark_end)/1e6,(double)(promotion_end-sweep_end)/1e6,(double)(world_end-promotion_end)/1e6,bad_self,(unsigned long long)touch_dropped_before,(unsigned long long)touch_dropped_after);fclose(yf);
  }
- gc_destroy_flush();gc_stw_write(&receipt,begin);if(s.classes&&complete)gc_fast_inventory_write(&s,begin);
+ gc_destroy_flush();gc_stw_write(&receipt,begin);if(s.classes&&(complete||quarantined))gc_fast_inventory_write(&s,begin);
  static pid_t csv_pid;bool first=csv_pid!=getpid();csv_pid=getpid();
  FILE *f;
  f=fopen(GC_FAST_DIR "gc-collect-slices.csv",first?"w":"a");if(f){
@@ -574,7 +578,7 @@ static void gc_fast_debug_poll(struct dvm *vm){
   size_t max_scope=0;if(vm->gc)for(struct dvm_gc_native_scope *q=vm->gc->scopes;q;q=q->next_vm)if(q->count>max_scope)max_scope=q->count;
   if(max_scope>4096&&max_scope>vm->heap_size/2)return; /* retry at next ordinary safepoint */
   if(!perf_gc_allowed(1)){gc_frame_retry=true;return;} /* preserve pending manual request until a frame boundary */
-  (void)dvm_gc_fast_collect(vm,"manual_debug");
+  if(!dvm_gc_fast_collect(vm,"manual_debug"))return;
   manual=fopen(GC_FAST_DIR "gc-collection-now","w");if(manual){fputs("0\n",manual);fclose(manual);}return;
  }
 }

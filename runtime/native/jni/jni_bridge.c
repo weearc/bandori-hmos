@@ -5857,5 +5857,6 @@ static void bridge_install_real_slots(struct jni_bridge *b)
 #undef INSTALL_FIELDS
 #undef INSTALL_ARRAYS
 
-/* ==== 文件末尾：桥主体实现完毕 ==== */
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
 #include "jni_gc_selftest.inc"
+#endif

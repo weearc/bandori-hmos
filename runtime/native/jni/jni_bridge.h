@@ -118,9 +118,11 @@ int jni_bridge_with_native_observer(jni_native_observer observer,void *userdata,
 bool jni_bridge_native_registered(struct dvm *vm, const char *class_name,
  const char *method, const char *sig);
 uint32_t jni_bridge_native_registration_count(struct dvm *vm);
+#ifndef LUNARIA_TASK7_LOGIN_PANEL
 /* Real JNI table integration checks; caller supplies an UTF-8 report path.
  * Requires a live bridge and a clean current-thread exception state. */
 bool jni_gc_selftest(struct dvm *vm,const char *path);
+#endif
 
 #ifdef __cplusplus
 }
