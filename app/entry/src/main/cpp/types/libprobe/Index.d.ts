@@ -21,6 +21,7 @@ export const prepareNativeAssets: (directory: string, apkFd: number, offset: num
 export const nativeAssetsStatus: () => string;
 export const apkVersionInfo: () => string;
 export const appVmWindowReady: () => string;
+export const setUnityWindowState: (flags: number) => void;
 export const appVmHeartbeat: () => string;
 export const loadingStatus: () => string;
 export const audioLatencyStatus: () => string;

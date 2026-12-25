@@ -496,8 +496,24 @@ static int RequestUnityViewFocus(void*,uint32_t) {
     if(!call||!SubmitHostCall(call,"unity_focus|"+std::to_string(call->id))||!WaitHostCall(call,5000))return -1;
     return call->status==1?1:(call->status==0?0:-1);
 }
+// A single snapshot keeps visibility and focus from the same window event.
+static std::atomic<int> unityWindowState{-1};
+static napi_value SetUnityWindowState(napi_env env,napi_callback_info info) {
+    size_t argc=1;
+    napi_value arg;
+    int32_t flags;
+    if(napi_get_cb_info(env,info,&argc,&arg,nullptr,nullptr)!=napi_ok||argc!=1||
+       napi_get_value_int32(env,arg,&flags)!=napi_ok||flags < -1||flags > 3){
+        napi_throw_type_error(env,nullptr,"Expected window state flags");return nullptr;
+    }
+    unityWindowState.store(flags,std::memory_order_relaxed);
+    return nullptr;
+}
 static int QueryUnityActivityState(void*,int* showing,int* focused) {
     if(!showing||!focused)return -1;
+    int snapshot=unityWindowState.load(std::memory_order_relaxed);
+    if(snapshot>=0){*showing=snapshot&1;*focused=(snapshot>>1)&1;return 0;}
+    // Query directly only while the stage has no valid snapshot.
     *showing=*focused=0;
     auto call=BeginHostCall(HOST_OP_UNITY_STATE);
     if(!call||!SubmitHostCall(call,"unity_state|"+std::to_string(call->id))||!WaitHostCall(call,5000)||call->status!=1)return -1;
@@ -1582,6 +1598,9 @@ static void ExecuteSdkTrace(napi_env,void* data) {
             using SetRotationHost=void(*)(int(*)(void*,int*),void*);
             auto setRotationHost=reinterpret_cast<SetRotationHost>(dlsym(runtime,"sdk_set_display_rotation_host"));
             if(setRotationHost)setRotationHost(RequestHostRotation,nullptr);
+            // Select the gesture mode before XComponent can enqueue its first DOWN.
+            auto configureInput=reinterpret_cast<void(*)()>(dlsym(runtime,"sdk_input_configure"));
+            if(configureInput)configureInput();
             static const TouchApi api{
                 reinterpret_cast<QueueTouchFn>(dlsym(runtime,"sdk_input_queue_touch")),
                 reinterpret_cast<QueueTapFn>(dlsym(runtime,"sdk_input_queue_tap")),
@@ -1910,6 +1929,7 @@ static napi_value Init(napi_env env,napi_value exports) {
         {"androidLibc",nullptr,AndroidLibc,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"sdkTrace",nullptr,SdkTrace,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"appVmWindowReady",nullptr,AppVmWindowReady,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setUnityWindowState",nullptr,SetUnityWindowState,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"appVmHeartbeat",nullptr,AppVmHeartbeat,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"loadingStatus",nullptr,LoadingStatus,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"audioLatencyStatus",nullptr,AudioLatencyStatus,nullptr,nullptr,nullptr,napi_default,nullptr},

@@ -12,6 +12,13 @@ HarmonyOS 工程位于 [app/](../app/)。宿主负责系统资源和页面生命
 
 [CMakeLists.txt](../app/entry/src/main/cpp/CMakeLists.txt) 定义宿主的 `probe` 和 `probe_payload` 两个目标。共享头文件以 `runtime/` 为包含根目录。宿主通过 [类型声明](../app/entry/src/main/cpp/types/libprobe/Index.d.ts) 向 ArkTS 暴露原生接口。
 
+## 输入、帧回调与回收
+
+- 宿主在发布触摸接口前调用 `sdk_input_configure`。应用默认使用[多指输入](../runtime/unity/input/multitouch_runtime.inc)，显式设置 `multitouch-enable=0` 可使用单指兼容路径。只有队列为空且所有触点都已释放时才切换模式。队列为每个已接收的触点预留收尾空间。
+- `EntryAbility` 通过窗口事件更新可见性和焦点快照。运行时优先读取快照，快照不可用时才向 ArkTS 查询。应用前后台生命周期仍由 `onForeground` 和 `onBackground` 驱动。
+- [Choreographer](../runtime/android/view/choreographer_runtime.inc) 的帧请求内含队列节点。原生 VSync 回调只负责排队，[Looper](../runtime/java/concurrent/thread_runtime.c) 在单次派发结束后释放借用。取消方只清理已从队列摘除的任务，已出队的任务由派发方清理。
+- 常驻 VM 仅在[后台回收窗口](../runtime/vm/gc/gc_background.inc)尝试 GC。JNI 非法释放负例仅在独立探针中运行。无法可靠枚举引用时保留全部对象，保留手动回收请求和原内存压力基线。
+
 ## 按职责定位源码
 
 | 范围 | 子目录 | 从这里开始 |

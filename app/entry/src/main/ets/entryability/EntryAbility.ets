@@ -9,6 +9,16 @@ export default class EntryAbility extends UIAbility {
   private pageSizeOverride: string = '';
   private pageMapProbeOnly: boolean = false;
   private destroyed: boolean = false;
+  private windowStage: window.WindowStage | undefined = undefined;
+  private publishWindowState = (): void => {
+    if (!this.windowStage) { return; }
+    try {
+      const main = this.windowStage.getMainWindowSync();
+      probe.setUnityWindowState((main.isWindowShowing() ? 1 : 0) | (main.isFocused() ? 2 : 0));
+    } catch (error) {
+      probe.setUnityWindowState(-1);
+    }
+  };
   private heartbeatTimer: number = -1;
   private assetProgressTimer: number = -1;
   private loadingTimer: number = -1;
@@ -137,6 +147,13 @@ export default class EntryAbility extends UIAbility {
   }
   onWindowStageCreate(stage: window.WindowStage): void {
     hilog.info(0xFF00, 'NativeProbeLife', 'HOST_LIFECYCLE onWindowStageCreate wall=%{public}s', String(Date.now()));
+    try {
+      stage.on('windowStageEvent', this.publishWindowState);
+      this.windowStage = stage;
+      this.publishWindowState();
+    } catch (error) {
+      hilog.warn(0xFF00, 'NativeProbeLife', 'Window events unavailable, using direct queries');
+    }
     stage.getMainWindow().then(async (main: window.Window) => {
       await main.setPreferredOrientation(window.Orientation.LANDSCAPE);
       hilog.info(0xFF00, 'NativeProbeLife', 'HOST_CONTENT_LOAD source=window_stage wall=%{public}s', String(Date.now()));
@@ -159,5 +176,15 @@ export default class EntryAbility extends UIAbility {
     hilog.info(0xFF00, 'NativeProbeLife', 'HOST_LIFECYCLE onDestroy wall=%{public}s', String(Date.now()));
     probe.stop();
   }
-  onWindowStageDestroy(): void { hilog.info(0xFF00, 'NativeProbeLife', 'HOST_LIFECYCLE onWindowStageDestroy wall=%{public}s', String(Date.now())); }
+  onWindowStageDestroy(): void {
+    const stage = this.windowStage;
+    this.windowStage = undefined;
+    probe.setUnityWindowState(-1);
+    try {
+      stage?.off('windowStageEvent', this.publishWindowState);
+    } catch (error) {
+      hilog.warn(0xFF00, 'NativeProbeLife', 'Window stage already unavailable');
+    }
+    hilog.info(0xFF00, 'NativeProbeLife', 'HOST_LIFECYCLE onWindowStageDestroy wall=%{public}s', String(Date.now()));
+  }
 }

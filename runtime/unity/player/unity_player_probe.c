@@ -98,6 +98,17 @@ static struct timespec touch_timeout(uint64_t delay_ns){
 }
 static queued_touch touch_queue[4096];
 static unsigned touch_head,touch_tail;
+/* Producer state under touch_lock, independent of drain timing. */
+static mt_state multitouch_state;
+static bool legacy_pressed;
+static bool touch_idle(void){
+ return touch_head==touch_tail&&!legacy_pressed&&!multitouch_state.count;
+}
+static unsigned touch_free_slots(void){
+ unsigned end=touch_head;
+ if(end<=touch_tail)end+=TOUCH_QUEUE_CAP;
+ return end-touch_tail-1;
+}
 static uint64_t touch_queued,touch_dropped;
 static _Atomic uint64_t touch_injected,touch_failed;
 #ifdef BANDORI_DIAGNOSTICS
@@ -115,7 +126,7 @@ void sdk_input_play_snapshot(uint64_t *values){
 static void play_touch_controls(void){
  const char *names[]={"play-touch-front","play-touch-preserve","play-touch-timestamps"};atomic_int *flags[]={&play_touch_front,&play_touch_preserve,&play_touch_timestamps};
  for(unsigned i=0;i<3;i++){char path[256];snprintf(path,sizeof path,"/data/storage/el2/base/haps/entry/files/sdkdex/%s",names[i]);FILE *f=fopen(path,"r");int n=0;if(f){(void)fscanf(f,"%d",&n);fclose(f);}if(i!=1)atomic_store(flags[i],n==1);else{
-  pthread_mutex_lock(&touch_lock);if(touch_head==touch_tail){touch_head=touch_tail=0;touch_capacity=n==1||atomic_load(&multitouch_enabled)?4096:64;atomic_store(flags[i],n==1);}pthread_mutex_unlock(&touch_lock);
+  pthread_mutex_lock(&touch_lock);if(touch_idle()){touch_head=touch_tail=0;touch_capacity=n==1||atomic_load(&multitouch_enabled)?4096:64;atomic_store(flags[i],n==1);}pthread_mutex_unlock(&touch_lock);
  }}
 }
 /* Read-only GC diagnostic: snapshot queue counters under the producer lock. */
@@ -154,8 +165,7 @@ static void enqueue_single(int action,int pointer_id,float x,float y,int64_t eve
  * together so real touches can never be mistaken for an artificial press. */
 __attribute__((visibility("default"))) int sdk_input_queue_tap(float x,float y,int64_t event_time_ns){
  pthread_mutex_lock(&touch_lock);
- unsigned next=(touch_tail+1)%TOUCH_QUEUE_CAP;
- if(next==touch_head||(next+1)%TOUCH_QUEUE_CAP==touch_head){
+ if(touch_free_slots()<2+multitouch_state.count+legacy_pressed){
   touch_full_count++;touch_dropped+=2;
   pthread_mutex_unlock(&touch_lock);
   return -1;
@@ -186,12 +196,15 @@ static bool trim_old_moves(void){
  return dropped!=0;
 }
 
-static bool legacy_pressed; /* Under touch_lock, independent of drain timing. */
 __attribute__((visibility("default"))) int sdk_input_queue_touch(int action,int pointer_id,float x,float y,int64_t event_time_ns){
  pthread_mutex_lock(&touch_lock);
- if((touch_tail+1)%TOUCH_QUEUE_CAP==touch_head){
+ /* A delayed legacy fallback cannot join a gesture already in multi mode. */
+ if(multitouch_state.count){pthread_mutex_unlock(&touch_lock);return -EBUSY;}
+ /* A DOWN or MOVE cannot spend the last slot needed by UP or CANCEL. */
+ unsigned reserve=action==0||(action==2&&legacy_pressed);
+ if(touch_free_slots()<=reserve){
   touch_full_count++;
-  if(atomic_load(&play_touch_preserve)||!trim_old_moves()){
+  if(atomic_load(&play_touch_preserve)||!trim_old_moves()||touch_free_slots()<=reserve){
    touch_dropped++;
    pthread_mutex_unlock(&touch_lock);
    return -1;
@@ -689,6 +702,9 @@ static bool run_foreground_lifecycle(state *s){
   * 加载线程进入首帧提交（72pl 实测 30 秒内 submissions=0 且 AsyncRead/
   * Job.Worker 线程仍在等待）。capture 超时 240 秒，留足余量。 */
  bool submission_reported=false;
+ /* Load controls before the first drain. In the app the background GC poll
+  * refreshes them while stopped. Only profiling needs live foreground I/O. */
+ perf_config_poll();
  touch_publish(s);
  if(!touch_worker_start(s))atomic_store(&touch_worker_enabled,0);
  uint64_t owner_deadline=perf_now()+120000000000ull,owner_controls=0,owner_focus=0,owner_threads=0;
@@ -698,9 +714,11 @@ static bool run_foreground_lifecycle(state *s){
   if(owner_now-owner_controls>=100000000ull){
    owner_controls=owner_now;
    owner_poll_tick=true;
-   perf_config_poll(); /* Controls stay <=10Hz even when input wakes owner. */
   }
   drain_touches(s);
+#if defined(BANDORI_DIAGNOSTICS) || !defined(LUNARIA_TASK7_LOGIN_PANEL)
+  if(owner_poll_tick)perf_config_poll();
+#endif
   unsigned long long submitted=egl_window_runtime_successful_submissions();
   if(submitted>s->submission_baseline&&!submission_reported){require_record(s,fprintf(s->file,"event=engine_submission_observed delta=%llu visible_first_frame=unverified\n",submitted-s->submission_baseline));submission_reported=true;}
   unsigned depth=dvm_gil_unlock_all(s->vm);

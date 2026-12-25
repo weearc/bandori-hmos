@@ -8,7 +8,10 @@ def player_source(body):
  bool app_paused=false;
  uint64_t stopped_epoch=0,gc_after=0;
  bool resume_started=false,resume_fault=false,resume_verify=false;
- uint64_t resume_since=0,resume_steps=0,resume_submissions=0,owner_health=0;
+ uint64_t resume_since=0,resume_steps=0,resume_submissions=0;
+#ifdef BANDORI_DIAGNOSTICS
+ uint64_t owner_health=0;
+#endif
  extern int activity_runtime_resume_flag(const char *);
  /* The owner keeps the activity across onStop, including background GC. */
  if(!dvm_gc_pin_checked(s->vm,s->activity))return false;
@@ -16,7 +19,10 @@ def player_source(body):
  bool submission_reported=false;''',1)
     body=body.replace('for(int i=0;perf_now()<owner_deadline;i++)','for(uint64_t i=0;!sdk_app_vm_should_destroy()&&!dvm_is_stopping(s->vm);i++)',1)
     body=body.replace('  drain_touches(s);', '''  extern void login_panel_poll(struct dvm *,dvm_ref);
-  if(!app_paused){if(owner_poll_tick)login_panel_poll(s->vm,s->activity);drain_touches(s);}
+  if(!app_paused){
+   drain_touches(s);
+   if(owner_poll_tick)login_panel_poll(s->vm,s->activity);
+  }
   else if(owner_poll_tick&&stopped_epoch){
    if(stopped_epoch!=sdk_app_vm_background_epoch())stopped_epoch=0;
    else if(owner_now>=gc_after&&!atomic_load(&touch_drain_owner)&&!jni_bridge_pending(s->bridge))
@@ -28,13 +34,15 @@ def player_source(body):
 ''',1)
     body=body.replace('(i+1)/10);log_threads','(int)((i+1)/10));log_threads',1)
     body=body.replace('  unsigned long long submitted=egl_window_runtime_successful_submissions();', '''  unsigned long long submitted=egl_window_runtime_successful_submissions();
+#ifdef BANDORI_DIAGNOSTICS
   if(owner_now-owner_health>=1000000000ull){owner_health=owner_now;
   if(activity_runtime_resume_flag("freeze180-observe")){
    extern void result_black_wait_snapshot(void);result_black_wait_snapshot();
    FILE *health=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/freeze180-heartbeat.csv","a");
    if(health){int life,started,resumed;extern void activity_runtime_lifecycle_snapshot(struct dvm *,int *,int *,int *);activity_runtime_lifecycle_snapshot(s->vm,&life,&started,&resumed);
     fprintf(health,"%d,%llu,%llu,%llu,%llu,%d,%d,%d,%d\\n",getpid(),(unsigned long long)perf_now(),submitted,egl_window_runtime_last_submission_ns(),(unsigned long long)s->vm->steps,app_paused,life,started,resumed);fclose(health);}
-  }}''',1)
+  }}
+#endif''',1)
     body=body.replace('owner_threads=owner_now;log_threads', 'owner_threads=owner_now;dvm_lifetime_note(s->vm,app_paused?"APP_VM_BACKGROUND_HEARTBEAT":"APP_VM_FOREGROUND_HEARTBEAT");log_threads',1)
     start=body.index('   int next_focus=0;')
     end=body.index('\n  }\n }\n unity_attach_debug_snapshot("frame_wait_end");',start)

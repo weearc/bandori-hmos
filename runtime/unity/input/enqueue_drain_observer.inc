@@ -96,10 +96,11 @@ static void ed_record(struct ed_row row){
 }
 extern void sdk_input_play_snapshot(uint64_t *);
 #endif
-static int ed_flag(const char *name){
- char path[256];snprintf(path,sizeof path,ED_DIR "%s",name);FILE *f=fopen(path,"r");int value=0;
+static int ed_flag_default(const char *name,int value){
+ char path[256];snprintf(path,sizeof path,ED_DIR "%s",name);FILE *f=fopen(path,"r");
  if(f){(void)fscanf(f,"%d",&value);fclose(f);}return value==1;
 }
+static int ed_flag(const char *name){return ed_flag_default(name,0);}
 static void ed_controls(void){
  multitouch_poll();
  play_touch_controls();

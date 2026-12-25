@@ -1,7 +1,6 @@
-/* Included by unity_player_probe.c. All switches default off. Host enqueue
+/* Included by unity_player_probe.c. Host enqueue
  * never enters VM/GIL, allocates objects, calls guest code or writes files. */
 extern dvm_ref sdk_motion_event_create_multi(struct dvm *,const mt_packet *);
-static mt_state multitouch_state;
 static atomic_int multitouch_observe;
 #ifdef BANDORI_DIAGNOSTICS
 extern uint64_t sdk_motion_event_sequence(struct dvm *,dvm_ref);
@@ -24,12 +23,15 @@ __attribute__((visibility("default"))) int sdk_input_queue_multitouch(const mt_p
   pthread_mutex_unlock(&touch_lock);
   return -ENOSYS;
  }
- unsigned next=(touch_tail+1)%TOUCH_QUEUE_CAP;
 #ifdef BANDORI_DIAGNOSTICS
  mt_received++;
  bool regression=multitouch_state.last_ns&&host->event_ns<multitouch_state.last_ns;
 #endif
- if(next==touch_head){
+ /* Each accepted finger owns one future UP slot. CANCEL consumes just one.
+  * Admission happens before mt_normalize commits the new active set. */
+ unsigned reserve=host->action==0?multitouch_state.count+1:
+                  host->action==2?multitouch_state.count:0;
+ if(touch_free_slots()<=reserve){
   touch_full_count++;touch_dropped++;
 #ifdef BANDORI_DIAGNOSTICS
   input_obs_record(INPUT_REJECT,host->sequence,host->action,-ENOBUFS,host->callback_ns,perf_now());
@@ -59,7 +61,7 @@ __attribute__((visibility("default"))) int sdk_input_queue_multitouch(const mt_p
  }
  input_obs_record_count(INPUT_ENQUEUE,packet.sequence,packet.action,0,host->callback_ns,packet.enqueue_ns,(int)packet.count);
 #endif
- touch_tail=next;touch_queued++;ed_notify_and_unlock();return 0;
+ touch_tail=(touch_tail+1)%TOUCH_QUEUE_CAP;touch_queued++;ed_notify_and_unlock();return 0;
 }
 #ifdef BANDORI_DIAGNOSTICS
 void sdk_input_native_touch_done(struct dvm *vm,dvm_ref event,int accepted){
@@ -149,22 +151,32 @@ static void mt_write_packet(FILE *f,const mt_trace *t,const mt_packet *p,const c
  }
 }
 #endif
+/* Called before the host publishes TouchApi and on the control worker.
+ * Never change the queue layout or the gesture protocol mid-stream. */
+__attribute__((visibility("default"))) void sdk_input_configure(void){
+#ifdef LUNARIA_TASK7_LOGIN_PANEL
+ int enabled=ed_flag_default("multitouch-enable",1);
+#else
+ int enabled=ed_flag("multitouch-enable");
+#endif
+ pthread_mutex_lock(&touch_lock);
+ if(touch_idle()){
+  touch_head=touch_tail=0;
+  touch_capacity=(enabled||atomic_load(&play_touch_preserve))?4096:64;
+  atomic_store(&multitouch_enabled,enabled);
+ }
+ pthread_mutex_unlock(&touch_lock);
+}
 static void multitouch_poll(void){
  static uint64_t last;uint64_t now=perf_now();if(now-last<1000000000ull)return;last=now;
 #if defined(LUNARIA_TASK6F_PREFLIGHT) || defined(LUNARIA_TASK6K_OBSERVER)
  multitouch_unity_flush();
 #endif
- int enabled=ed_flag("multitouch-enable");
+ sdk_input_configure();
+#ifdef BANDORI_DIAGNOSTICS
  pthread_mutex_lock(&touch_lock);
- if(touch_head==touch_tail&&!legacy_pressed&&!multitouch_state.count){
-  atomic_store(&multitouch_enabled,enabled);
-  if(enabled){touch_head=touch_tail=0;touch_capacity=4096;}
- }
-#ifdef BANDORI_DIAGNOSTICS
  bool pending=mt_trace_head!=mt_trace_tail||mt_native_head!=mt_native_tail;
-#endif
  pthread_mutex_unlock(&touch_lock);
-#ifdef BANDORI_DIAGNOSTICS
  int observe=ed_flag("multitouch-observe");
  atomic_store(&multitouch_observe,observe);
  if(!observe&&!pending)return;
