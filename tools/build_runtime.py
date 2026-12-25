@@ -669,7 +669,7 @@ common.extend(['-Werror=implicit-function-declaration','-Werror=incompatible-poi
 android_stdio_probe = os.environ.get('ANDROID_STDIO_PROBE') == '1'
 if android_stdio_probe:
     common.append('-DLUNARIA_ANDROID_STDIO_PROBE=1')
-diagnostics = os.environ.get('BANDORI_DIAGNOSTICS') == '1'
+diagnostics = os.environ.get('BANDORI_DIAGNOSTICS', '1') == '1'
 if diagnostics:
     common.append('-DBANDORI_DIAGNOSTICS=1')
 if os.environ.get('DVM_GC_WRITE_BARRIER')=='1':
