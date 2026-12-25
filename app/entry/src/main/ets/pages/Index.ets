@@ -1950,32 +1950,41 @@ const SETTINGS_CAPABILITY_SUMMARY: string = 'Settings capability evidence: suppo
         } })
     }, (page: GenericWebPage): string => { return page.id + ':' + String(page.serial); })
     if (!this.loadingSplashDisabled && this.splashVisible && this.loadingError.length === 0) {
-      Column({ space: 24 }) {
-        Row({ space: 9 }) {
-          Row() {}.width(9).height(28).borderRadius(5).backgroundColor('#515968')
-          Row() {}.width(9).height(48).borderRadius(5).backgroundColor('#515968')
-          Row() {}.width(9).height(36).borderRadius(5).backgroundColor('#515968')
-        }.height(56).alignItems(VerticalAlign.Center)
-        Stack({ alignContent: Alignment.Start }) {
-          Row() {}.width('100%').height('2px').backgroundColor('#ECEEF1')
-          Row() {}.width(this.splashProgress + '%').height('2px').backgroundColor('#697585')
-        }.width(220).height('2px')
-        Text(this.splashLabel).fontSize('14fp').fontColor('#777D86').maxLines(1)
+      Column() {
+        Row({ space: 8 }) {
+          Row() {}.width(10).height(28).borderRadius(5).backgroundColor('#394158')
+          Row() {}.width(10).height(52).borderRadius(5)
+            .linearGradient({ direction: GradientDirection.Bottom, colors: [['#FF8596', 0], ['#E43B73', 1]] })
+          Row() {}.width(10).height(38).borderRadius(5).backgroundColor('#394158')
+        }.alignItems(VerticalAlign.Center).margin({ bottom: 32 })
+        Row() {
+          Row() {}.width(this.splashProgress + '%').height('100%').borderRadius(2)
+            .linearGradient({ direction: GradientDirection.Right, colors: [['#E43B73', 0], ['#FF8596', 1]] })
+        }.width(224).constraintSize({ maxWidth: '80%' }).height(3).borderRadius(2).backgroundColor('#ECEEF4')
+        Text(this.splashLabel).fontSize(14).fontWeight(FontWeight.Medium).fontColor('#596178')
+          .maxLines(1).margin({ top: 14 })
       }.id('loading-splash').width('100%').height('100%').justifyContent(FlexAlign.Center)
         .backgroundColor('#FFFFFF').opacity(this.splashOpacity).hitTestBehavior(HitTestMode.None)
         .onAppear(() => { this.probeLog('SPLASH_VISIBLE wall=' + Date.now()); this.updateSplash(); })
     }
     if (!this.loadingSplashDisabled && this.loadingError.length > 0) {
-      Column({ space: 16 }) {
-        Text('暂时无法启动').fontSize(20).fontColor('#333B48')
-        Text(this.loadingError).fontSize('14fp').fontColor('#777D86')
-        Row({ space: 16 }) {
-          Button('重试').id('loading-retry').onClick(() => { this.retrySplash(); })
-          Button('查看日志').id('loading-view-logs').onClick(() => { this.splashLogs = !this.splashLogs; })
-        }
+      Column({ space: 12 }) {
+        Text('暂时无法启动').fontSize(20).fontWeight(FontWeight.Medium).fontColor('#394158')
+        Text(this.loadingError).fontSize(14).fontColor('#596178').textAlign(TextAlign.Center)
+          .constraintSize({ maxWidth: '80%' })
+        Row({ space: 12 }) {
+          Button('重试').id('loading-retry').backgroundColor('#CB3465').fontColor(Color.White)
+            .width(108).height(44).fontSize(15).onClick(() => { this.retrySplash(); })
+          Button(this.splashLogs ? '收起日志' : '查看日志').id('loading-view-logs')
+            .backgroundColor('#F0F2F7').fontColor('#394158').width(108).height(44).fontSize(15)
+            .onClick(() => { this.splashLogs = !this.splashLogs; })
+        }.margin({ top: 12 })
         if (this.splashLogs) {
-          Text(this.vmBootStatus.slice(0, 1200)).id('loading-error-log').fontSize(12).fontColor('#555D68')
-            .maxLines(12).width('80%')
+          Scroll() {
+            Text(this.vmBootStatus.slice(0, 1200)).id('loading-error-log').fontSize(12).fontColor('#596178')
+              .width('100%').padding(12)
+          }.width('80%').constraintSize({ maxWidth: 540, maxHeight: '36%' })
+            .backgroundColor('#F6F7FA').borderRadius(12).clip(true)
         }
       }.id('loading-error-card').width('100%').height('100%').justifyContent(FlexAlign.Center)
         .backgroundColor('#FFFFFF').hitTestBehavior(HitTestMode.Transparent)
