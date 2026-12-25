@@ -31,7 +31,7 @@ static void detach_worker_jni(struct dvm *v){
  }
 }
 struct handler{dvm_ref looper,callback;bool async;};
-struct task{dvm_ref handler,runnable,message;uint64_t due,sequence;struct task *next;};
+struct task{dvm_ref handler,runnable,message;bool vsync;uint64_t due,sequence;struct task *next;};
 struct worker{struct dvm *vm;dvm_ref self,name,looper;uint64_t looper_identity;pthread_t thread;bool started,ready,alive,quit,joined,active,plain,loop_failed;int priority;bool priority_attempted,priority_applied;int priority_errno,priority_nice;struct task *head,*gc_inflight,*gc_retiring;unsigned queued,executed,cancelled;struct worker *next;};
 struct plain_thread { struct dvm *vm; dvm_ref self,target,name,group; uint64_t identity; bool daemon,started,alive; int priority; struct plain_thread *next; };
 static void worker_payload_release(void *data){struct worker *w=data;if(w&&!w->started)free(w);}
@@ -90,6 +90,8 @@ static void message_recycle_unchecked(struct dvm *v,dvm_ref ref){
  if((message_pool.recycled%4096)==1){FILE *f=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");if(f){fprintf(f,"ENGINE_LOG_MESSAGE_POOL pid=%d created=%llu hits=%llu recycled=%llu pooled=%u limit=50\n",getpid(),(unsigned long long)message_pool.created,(unsigned long long)message_pool.hits,(unsigned long long)message_pool.recycled,message_pool.count);fclose(f);}}
 }
 static void choreographer_install(struct dvm *v);
+static void choreo_retire(struct dvm *v,struct task *t);
+static void choreographer_stop(struct dvm *v,struct worker *worker);
 static void choreographer_shutdown(struct dvm *v);
 static bool choreographer_call(struct dvm *,const char *,const char *,const char *,dvm_ref,const union dvm_value *,int,union dvm_value *);
 static uint64_t now_ms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000+t.tv_nsec/1000000;}
@@ -1232,8 +1234,10 @@ static void trace_unity_message(struct dvm *v,struct handler *handler,dvm_ref me
 }
 static bool dispatch_body(struct worker *w,struct task *t){
  struct dvm *v=w->vm;
- struct gc_operation operation __attribute__((cleanup(gc_operation_end)));
- if(!gc_operation_begin(v,&operation))return false;
+ /* Looper.loop() can own an outer native scope for the thread's lifetime.
+  * Release this dispatch's borrows before retiring its private runnable. */
+ struct dvm_gc_native_scope scope __attribute__((cleanup(dvm_gc_native_leave)));
+ if(!dvm_gc_native_enter(v,&scope,0,"()V",NULL,0))return false;
  if(t->runnable){
   /* Handler.post can receive a FutureTask submitted through an executor.
    * Its run() is owned by executor_runtime_call, not by a guest method that
@@ -1295,12 +1299,88 @@ static void engine_thread_trace(struct dvm *v,struct worker *w,const char *event
   event,status,klass&&klass->name?klass->name:"?",(unsigned)w->self,
   (unsigned long long)(uintptr_t)pthread_self(),(unsigned)thread_runtime_current(v),(unsigned)ex,detail,(unsigned)w->looper,w->executed);
 }
+/* Detached nodes are consumed once, with the GIL and outside queue_lock. */
+static void task_finish(struct dvm *v,struct task *t){
+ if(t->vsync){choreo_retire(v,t);return;}
+ if(t->message)message_recycle_unchecked(v,t->message);
+ free(t);
+}
+/* Called once on actual thread exit, even when Looper.loop() was nested. */
+static void worker_cancel_tasks(struct worker *w){
+ struct dvm *v=w->vm;
+ pthread_mutex_lock(&queue_lock);
+ w->gc_retiring=w->head;w->head=NULL;w->queued=0;
+ while(w->gc_retiring){
+  struct task *t=w->gc_retiring;w->gc_retiring=t->next;t->next=NULL;
+  pthread_mutex_unlock(&queue_lock);
+  task_finish(v,t);++w->cancelled;
+  pthread_mutex_lock(&queue_lock);
+ }
+ pthread_mutex_unlock(&queue_lock);
+ if(w->ready)choreographer_stop(v,w);
+}
 /* Enter with the GIL released; return with it released. */
 static void worker_loop(struct worker *w){
  struct dvm *v=w->vm;
- for(;;){pthread_mutex_lock(&queue_lock);while(!w->quit&&(!w->head||w->head->due>now_ms())){struct timespec until=deadline(20);pthread_cond_timedwait(&changed,&queue_lock,&until);}if(w->quit){struct task *cancelled=w->head;w->gc_retiring=cancelled;w->head=NULL;w->queued=0;pthread_mutex_unlock(&queue_lock);dvm_gil_acquire(v);while(cancelled){struct task *next=cancelled->next;if(cancelled->message)message_recycle_unchecked(v,cancelled->message);pthread_mutex_lock(&queue_lock);w->gc_retiring=next;pthread_mutex_unlock(&queue_lock);free(cancelled);cancelled=next;w->cancelled++;}dvm_gil_release(v);break;}struct task *t=w->head;w->head=t->next;t->next=NULL;w->gc_inflight=t;--w->queued;w->active=true;pthread_mutex_unlock(&queue_lock);
-  bool failed=false;dvm_gil_acquire(v);if(!dvm_is_stopping(v)){bool ok=dispatch(w,t);if(!ok||dvm_exception(v)){if(w->plain)engine_thread_trace(v,w,"dispatch","failed");{char why[512]="-";dvm_ref ex=dvm_exception(v);if(ex)dvm_describe_exception(v,ex,why,sizeof why);FILE*df=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");if(df){dvm_ref receiver=t->runnable?t->runnable:t->handler;struct dvm_object *receiver_object=dvm__obj(v,receiver);struct dvm_class *receiver_class=receiver_object?receiver_object->cls:NULL;fprintf(df,"WORKER_DISPATCH_FAILED ok=%d plain=%d why=%s pid=%d tid=%ld worker=%u looper=%u guest_thread=%u handler=%u runnable=%u message=%u task_receiver=%u task_class=%s task_method=%s task_sig=%s total_steps=%llu outer_call_steps=%llu executed_before=%u\n",ok?1:0,w->plain?1:0,why,getpid(),(long)syscall(SYS_gettid),(unsigned)w->self,(unsigned)w->looper,(unsigned)thread_runtime_current(v),(unsigned)t->handler,(unsigned)t->runnable,(unsigned)t->message,(unsigned)receiver,receiver_class&&receiver_class->name?receiver_class->name:"?",t->runnable?"run":"handler_dispatch",t->runnable?"()V":"(Landroid/os/Message;)V",(unsigned long long)v->steps,(unsigned long long)v->call_steps,w->executed);fclose(df);}}sdk_trace_async_failure(v,"dispatch");dvm_clear_exception(v);failed=true;}}if(t->message)message_recycle_unchecked(v,t->message);pthread_mutex_lock(&queue_lock);w->gc_inflight=NULL;pthread_mutex_unlock(&queue_lock);free(t);dvm_gil_release(v);
-  pthread_mutex_lock(&queue_lock);++w->executed;w->active=false;if(failed){w->quit=true;w->loop_failed=true;}pthread_cond_broadcast(&changed);pthread_mutex_unlock(&queue_lock);
+ for(;;){
+  pthread_mutex_lock(&queue_lock);
+  while(!w->quit){
+   if(!w->head){
+    pthread_cond_wait(&changed,&queue_lock);
+    continue;
+   }
+   uint64_t due=w->head->due;
+   if(due<=now_ms())break;
+   /* Queue timestamps are absolute CLOCK_MONOTONIC milliseconds. An earlier
+    * enqueue or quit broadcasts changed, so no periodic wakeup is needed. */
+   struct timespec until={.tv_sec=(time_t)(due/1000),.tv_nsec=(long)(due%1000)*1000000};
+   pthread_cond_clockwait(&changed,&queue_lock,CLOCK_MONOTONIC,&until);
+  }
+  if(w->quit){pthread_mutex_unlock(&queue_lock);break;}
+  struct task *t=w->head;w->head=t->next;--w->queued;w->active=true;
+  t->next=w->gc_inflight;w->gc_inflight=t;
+  pthread_mutex_unlock(&queue_lock);
+
+  bool failed=false;
+  dvm_gil_acquire(v);
+  if(!dvm_is_stopping(v)){
+   bool ok=dispatch(w,t);
+   if(!ok||dvm_exception(v)){
+    if(w->plain)engine_thread_trace(v,w,"dispatch","failed");
+#ifdef BANDORI_DIAGNOSTICS
+    FILE *df=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");
+    if(df){
+     char why[512]="-";
+     dvm_ref ex=dvm_exception(v),receiver=t->runnable?t->runnable:t->handler;
+     if(ex)dvm_describe_exception(v,ex,why,sizeof why);
+     struct dvm_class *cls=dvm_object_class(v,receiver);
+     fprintf(df,"WORKER_DISPATCH_FAILED ok=%d plain=%d why=%s pid=%d tid=%ld worker=%u looper=%u "
+             "guest_thread=%u handler=%u runnable=%u message=%u task_receiver=%u task_class=%s "
+             "task_method=%s task_sig=%s total_steps=%llu outer_call_steps=%llu executed_before=%u\n",
+             ok,w->plain,why,getpid(),(long)syscall(SYS_gettid),(unsigned)w->self,(unsigned)w->looper,
+             (unsigned)thread_runtime_current(v),(unsigned)t->handler,(unsigned)t->runnable,
+             (unsigned)t->message,(unsigned)receiver,cls&&cls->name?cls->name:"?",
+             t->runnable?"run":"handler_dispatch",t->runnable?"()V":"(Landroid/os/Message;)V",
+             (unsigned long long)v->steps,(unsigned long long)v->call_steps,w->executed);
+     fclose(df);
+    }
+#endif
+    sdk_trace_async_failure(v,"dispatch");
+    dvm_clear_exception(v);
+    failed=true;
+   }
+  }
+  pthread_mutex_lock(&queue_lock);
+  w->gc_inflight=t->next;t->next=NULL;
+  pthread_mutex_unlock(&queue_lock);
+  task_finish(v,t);
+  dvm_gil_release(v);
+
+  pthread_mutex_lock(&queue_lock);
+  ++w->executed;w->active=false;
+  if(failed){w->quit=true;w->loop_failed=true;}
+  pthread_cond_broadcast(&changed);
+  pthread_mutex_unlock(&queue_lock);
  }
 }
 static void *plain_worker_main(void *arg){
@@ -1320,6 +1400,8 @@ static void *plain_worker_main(void *arg){
  if(!failed)engine_thread_trace(v,w,"run_exit",receiver?(w->loop_failed?"loop_dispatch_failed":"returned"):"empty");
  if(t)t->alive=false;
  pthread_mutex_lock(&queue_lock);w->alive=false;w->active=false;w->quit=true;pthread_cond_broadcast(&changed);pthread_mutex_unlock(&queue_lock);
+ /* A plain Thread may prepare a Looper and return without entering loop(). */
+ if(w->ready)worker_cancel_tasks(w);
  detach_worker_jni(v);dvm_gil_release(v);return NULL;
 }
 static bool plain_start(struct dvm *v,struct plain_thread *t){
@@ -1389,7 +1471,7 @@ static void *worker_main(void *arg){
  dvm_gil_release(v);
  worker_loop(w);
  pthread_mutex_lock(&queue_lock);w->alive=false;pthread_cond_broadcast(&changed);pthread_mutex_unlock(&queue_lock);
- dvm_gil_acquire(v);detach_worker_jni(v);dvm_gil_release(v);return NULL;
+ dvm_gil_acquire(v);worker_cancel_tasks(w);detach_worker_jni(v);dvm_gil_release(v);return NULL;
 }
 static bool start(struct dvm *v,struct worker *w){
  pthread_mutex_lock(&queue_lock);if(w->started){pthread_mutex_unlock(&queue_lock);dvm__throw(v,"java/lang/IllegalThreadStateException","HandlerThread already started");return true;}
@@ -1402,20 +1484,49 @@ static dvm_ref await_looper(struct dvm *v,struct worker *w){
  bool timeout=w->alive&&!w->ready;dvm_ref result=w->alive&&w->ready?w->looper:0;pthread_mutex_unlock(&queue_lock);if(timeout)dvm__throw(v,"java/lang/IllegalStateException","Looper publication timed out");return result;
 }
 static bool enqueue(struct dvm *v,dvm_ref handler,dvm_ref runnable,dvm_ref message,int64_t delay,union dvm_value *out){
- const dvm_ref gc4_ref_o=(handler); if(!gc_operation_admit(v,gc4_ref_o))return true;struct handler *h=dvm__obj(v,gc4_ref_o)?dvm__obj(v,gc4_ref_o)->data:NULL;struct worker *w=h?worker_for_looper(v,h->looper):NULL;
- {union dvm_value cv={0},wv={0},ov={0};bool cok=message&&dvm_get_field(v,message,"callback","Ljava/lang/Runnable;",&cv);bool wok=message&&dvm_get_field(v,message,"what","I",&wv);bool ook=message&&dvm_get_field(v,message,"obj","Ljava/lang/Object;",&ov);
-  const char*oc="?";if(ov.l){struct dvm_class*ocls=dvm_object_class(v,ov.l);if(ocls&&ocls->name)oc=ocls->name;}
-  FILE*df=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");if(df){fprintf(df,"HANDLER_ENQUEUE handler=%u runnable=%u message=%u handler_state=%d worker=%d looper_ok=%d callback_read=%d callback=%u what_read=%d what=%d obj_read=%d obj=%u obj_class=%s\n",(unsigned)handler,(unsigned)runnable,(unsigned)message,h?1:0,w?1:0,h?thread_runtime_looper(v,h->looper)!=NULL:0,cok,(unsigned)cv.l,wok,wok?wv.i:-1,ook,(unsigned)ov.l,oc);fclose(df);}}
- if(!h||!w||!thread_runtime_looper(v,h->looper))return false;
+ struct dvm_object *o;
+ if(!gc_operation_lookup(v,handler,&o))return true;
+ struct handler *h=o?o->data:NULL;
+ struct worker *w=h?worker_for_looper(v,h->looper):NULL;
+#ifdef BANDORI_DIAGNOSTICS
+ FILE *trace=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");
+ if(trace){
+  union dvm_value cv={0},wv={0},ov={0};
+  bool cok=message&&dvm_get_field(v,message,"callback","Ljava/lang/Runnable;",&cv);
+  bool wok=message&&dvm_get_field(v,message,"what","I",&wv);
+  bool ook=message&&dvm_get_field(v,message,"obj","Ljava/lang/Object;",&ov);
+  struct dvm_class *cls=ov.l?dvm_object_class(v,ov.l):NULL;
+  fprintf(trace,"HANDLER_ENQUEUE handler=%u runnable=%u message=%u handler_state=%d worker=%d looper_ok=%d "
+          "callback_read=%d callback=%u what_read=%d what=%d obj_read=%d obj=%u obj_class=%s\n",
+          (unsigned)handler,(unsigned)runnable,(unsigned)message,h!=NULL,w!=NULL,w!=NULL,
+          cok,(unsigned)cv.l,wok,wok?wv.i:-1,ook,(unsigned)ov.l,cls&&cls->name?cls->name:"?");
+  fclose(trace);
+ }
+#endif
+ if(!w)return false;
  if(!runnable&&!message){dvm__throw(v,"java/lang/NullPointerException","posted task");return true;}
  struct message_lifetime_state *ms=message?message_state(v,message):NULL;if(message&&(!ms||ms->state!=MESSAGE_OWNED)){if(!dvm_exception(v))dvm__throw(v,"java/lang/IllegalStateException","Message already in use");return true;}
  struct task *t=calloc(1,sizeof *t);if(!t){dvm__throw(v,"java/lang/OutOfMemoryError","queued task");return true;}t->handler=handler;t->runnable=runnable;t->message=message;t->due=now_ms()+(delay>0?(uint64_t)delay:0);
  pthread_mutex_lock(&queue_lock);if(w->quit||!w->alive){pthread_mutex_unlock(&queue_lock);free(t);out->i=0;return true;}if(w->queued>=1024){pthread_mutex_unlock(&queue_lock);free(t);dvm__throw(v,"java/lang/IllegalStateException","diagnostic queue full");return true;}
- if(message){for(struct task *queued=w->head;queued;queued=queued->next)if(queued->message==message){pthread_mutex_unlock(&queue_lock);free(t);dvm__throw(v,"java/lang/IllegalStateException","Message already queued");return true;}
+ /* MESSAGE_OWNED is checked under the GIL and transitions to IN_USE before
+  * publishing the node. It covers queued and currently dispatched messages. */
+ if(message){
   union dvm_value target={.l=handler},when={.j=(int64_t)t->due};if(!dvm_set_field(v,message,"target","Landroid/os/Handler;",target)||!dvm_set_field(v,message,"when","J",when)){pthread_mutex_unlock(&queue_lock);free(t);dvm__throw(v,"java/lang/IllegalArgumentException","invalid Message object");return true;}}
  if(ms){ms->state=MESSAGE_IN_USE;dvm_pin(v,message);}
  bool front=delay==INT64_MIN;if(front)t->due=0;
- t->sequence=++run.sequence;struct task **at=&w->head;while(!front&&*at&&((*at)->due<t->due||((*at)->due==t->due&&(*at)->sequence<t->sequence)))at=&(*at)->next;t->next=*at;*at=t;++w->queued;out->i=1;pthread_cond_broadcast(&changed);pthread_mutex_unlock(&queue_lock);{FILE*df=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");if(df){fprintf(df,"HANDLER_ENQUEUED handler=%u message=%u queued=%u\n",(unsigned)handler,(unsigned)message,w->queued);fclose(df);}}return true;
+ t->sequence=++run.sequence;struct task **at=&w->head;
+ while(!front&&*at&&((*at)->due<t->due||((*at)->due==t->due&&(*at)->sequence<t->sequence)))at=&(*at)->next;
+ t->next=*at;*at=t;++w->queued;out->i=1;
+#ifdef BANDORI_DIAGNOSTICS
+ unsigned queued=w->queued;
+#endif
+ if(at==&w->head)pthread_cond_broadcast(&changed);
+ pthread_mutex_unlock(&queue_lock);
+#ifdef BANDORI_DIAGNOSTICS
+ FILE *df=fopen("/data/storage/el2/base/haps/entry/files/sdkdex/engine-probe.txt","a");
+ if(df){fprintf(df,"HANDLER_ENQUEUED handler=%u message=%u queued=%u\n",(unsigned)handler,(unsigned)message,queued);fclose(df);}
+#endif
+ return true;
 }
 static bool send_empty(struct dvm *v,dvm_ref handler,int what,int64_t delay,union dvm_value *out){
  const dvm_ref gc4_ref_h=(handler); if(!gc_operation_admit(v,gc4_ref_h))return true;if(!dvm__obj(v,gc4_ref_h)||!dvm__obj(v,gc4_ref_h)->data||!thread_runtime_looper(v,((struct handler *)dvm__obj(v,gc4_ref_h)->data)->looper))return false;
@@ -1512,21 +1623,21 @@ int thread_runtime_gc_payload(struct dvm *v,struct dvm_object *o,dvm_gc_visit_fn
  }
  if(o->data_destroy==message_state_free)return DVM_GC_PAYLOAD_ATOMIC; /* enum only; Message references are declared slots */
  if(o->data_destroy==choreo_request_release){
-  struct choreo_request *r=o->data;if(!r->owner||r->owner->vm!=v)return DVM_GC_PAYLOAD_INVALID;
+  struct choreo_request *r=o->data;
+  if(!r->owner)return DVM_GC_PAYLOAD_ATOMIC; /* discard may wait for a native borrow */
+  if(r->owner->vm!=v)return DVM_GC_PAYLOAD_INVALID;
   if(!visit)return DVM_GC_PAYLOAD_REFS;
-  if(pthread_mutex_trylock(&queue_lock))return DVM_GC_PAYLOAD_INVALID;
-  if(!r->released){visit(&r->callback,user);visit(&r->runnable,user);}
+  visit(&r->callback,user);visit(&r->task.runnable,user);
   visit(&r->owner->self,user);visit(&r->owner->looper,user);
-  if(r->task){visit(&r->task->handler,user);visit(&r->task->runnable,user);visit(&r->task->message,user);}
-  pthread_mutex_unlock(&queue_lock);return DVM_GC_PAYLOAD_REFS;
+  return DVM_GC_PAYLOAD_REFS;
  }
  if(o->data_destroy==choreo_cookie_release){
-  struct choreo *c=o->data;if(c->vm!=v)return DVM_GC_PAYLOAD_INVALID;
+  struct choreo *c=o->data;if(!c->active)return DVM_GC_PAYLOAD_ATOMIC;
+  if(c->vm!=v)return DVM_GC_PAYLOAD_INVALID;
   if(!visit)return DVM_GC_PAYLOAD_REFS;if(pthread_mutex_trylock(&queue_lock))return DVM_GC_PAYLOAD_INVALID;
   struct thread_gc_scan scan={.vm=v,.visit=visit,.user=user,.ok=true};
   thread_gc_slot(&scan,&c->looper);thread_gc_tasks(&scan,c->main_head);
-  size_t guard=0;for(struct choreo_request *r=c->all;r;r=r->all_next){if(++guard>1000000){scan.ok=false;break;}if(!r->released){thread_gc_slot(&scan,&r->callback);thread_gc_slot(&scan,&r->runnable);}}
-  guard=0;for(struct choreo_request *r=c->retired;r;r=r->all_next){if(++guard>1000000){scan.ok=false;break;}thread_gc_slot(&scan,&r->runnable);}
+  size_t guard=0;for(struct choreo_request *r=c->all;r;r=r->all_next){if(++guard>1000000){scan.ok=false;break;}thread_gc_slot(&scan,&r->callback);thread_gc_slot(&scan,&r->task.runnable);}
   pthread_mutex_unlock(&queue_lock);return scan.ok?DVM_GC_PAYLOAD_REFS:DVM_GC_PAYLOAD_INVALID;
  }
  if(o->data_destroy==rrw_state_destroy||o->data_destroy==rrw_handle_destroy){
@@ -1576,12 +1687,7 @@ static bool thread_runtime_gc_roots(struct dvm *v,dvm_gc_visit_fn visit,void *us
    size_t guard=0;
    for(struct choreo_request *r=c->all;r;r=r->all_next){
     if(++guard>1000000){s.ok=false;break;}
-    if(!r->released){thread_gc_slot(&s,&r->callback);thread_gc_slot(&s,&r->runnable);}
-   }
-   guard=0;
-   for(struct choreo_request *r=c->retired;r;r=r->all_next){
-    if(++guard>1000000){s.ok=false;break;}
-    thread_gc_slot(&s,&r->runnable);
+    thread_gc_slot(&s,&r->callback);thread_gc_slot(&s,&r->task.runnable);
    }
   }
   struct queue_identity *q=&queue_identities[i];
@@ -1607,7 +1713,8 @@ void thread_runtime_shutdown(struct dvm *v,unsigned grace){
  atomic_store_explicit(&rrw_shutdown_vm,v,memory_order_release);
  for(struct worker *w=run.workers;w;w=w->next){if(w->vm!=v||!w->started||w->joined)continue;uint64_t end=now_ms()+grace;pthread_mutex_lock(&queue_lock);
   while((w->active||(w->head&&w->head->due<=now_ms()))&&now_ms()<end){unsigned depth=dvm_gil_unlock_all(v);struct timespec until=deadline(10);pthread_cond_timedwait(&changed,&queue_lock,&until);pthread_mutex_unlock(&queue_lock);dvm_gil_relock(v,depth);pthread_mutex_lock(&queue_lock);}
-  w->quit=true;while(w->head){struct task *t=w->head;w->head=t->next;if(t->message)message_recycle_unchecked(v,t->message);free(t);++w->cancelled;}w->queued=0;bool busy=w->active;pthread_cond_broadcast(&changed);pthread_mutex_unlock(&queue_lock);if(busy)dvm_request_stop(v);
+  /* The worker owns both its in-flight dispatch and its remaining queue. */
+  w->quit=true;bool busy=w->active;pthread_cond_broadcast(&changed);pthread_mutex_unlock(&queue_lock);if(busy)dvm_request_stop(v);
   thread_runtime_join_host(v,w->thread);w->joined=true;sdk_trace_fprintf(stderr,"THREAD_SHUTDOWN joined=1 executed=%u cancelled=%u busy_at_deadline=%d\n",w->executed,w->cancelled,busy);
  }
  struct plain_thread **pp=&plain_threads;while(*pp){struct plain_thread *t=*pp;if(t->vm==v){*pp=t->next;free(t);}else pp=&t->next;}
